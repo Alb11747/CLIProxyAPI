@@ -1587,6 +1587,13 @@ type UsageDetail struct {
 	CacheReadTokens int64
 	// CacheCreationTokens is the cache creation token count.
 	CacheCreationTokens int64
+	// CacheCreation5mTokens and CacheCreation1hTokens are explicitly reported
+	// Claude cache creation counts by TTL. Nil means unknown; zero is reported.
+	// Values are raw observations: consumers must validate nonnegative counts and
+	// consistency with CacheCreationTokens before pricing them. They are not
+	// additional tokens and must not be added to TotalTokens.
+	CacheCreation5mTokens *int64 `json:",omitempty"`
+	CacheCreation1hTokens *int64 `json:",omitempty"`
 	// TotalTokens is the total token count.
 	TotalTokens int64
 }

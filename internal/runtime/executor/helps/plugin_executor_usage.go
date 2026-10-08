@@ -162,7 +162,8 @@ func ObserveMergedStreamUsage(buffer *StreamUsageBuffer, update usage.Detail) {
 
 // MergeStreamUsageDetail merges existing stream usage with a newer update.
 func MergeStreamUsageDetail(existing, update usage.Detail) usage.Detail {
-	merged := update
+	existing = existing.Clone()
+	merged := update.Clone()
 	if merged.InputTokens == 0 && existing.InputTokens > 0 {
 		merged.InputTokens = existing.InputTokens
 	}
@@ -174,6 +175,17 @@ func MergeStreamUsageDetail(existing, update usage.Detail) usage.Detail {
 	}
 	if merged.CacheCreationTokens == 0 && existing.CacheCreationTokens > 0 {
 		merged.CacheCreationTokens = existing.CacheCreationTokens
+	}
+	// Claude stream events report cumulative counters. Retain omitted TTL fields
+	// only while the aggregate is unchanged; a new aggregate without a new split
+	// leaves that split unknown. Explicit zero (or invalid negative) replaces it.
+	if merged.CacheCreationTokens == existing.CacheCreationTokens {
+		if merged.CacheCreation5mTokens == nil {
+			merged.CacheCreation5mTokens = existing.CacheCreation5mTokens
+		}
+		if merged.CacheCreation1hTokens == nil {
+			merged.CacheCreation1hTokens = existing.CacheCreation1hTokens
+		}
 	}
 	if merged.OutputTokens == 0 && existing.OutputTokens > 0 {
 		merged.OutputTokens = existing.OutputTokens

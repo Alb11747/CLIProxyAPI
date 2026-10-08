@@ -90,9 +90,28 @@ type Detail struct {
 	CachedTokens        int64
 	CacheReadTokens     int64
 	CacheCreationTokens int64
-	TotalTokens         int64
-	TokenBreakdown      TokenBreakdown
-	ResponseServiceTier string
+	// CacheCreation5mTokens and CacheCreation1hTokens preserve explicitly reported
+	// Claude cache creation counts by TTL. Nil means unknown; zero is reported.
+	// Negative counts are retained for consumer validation. These fields do not
+	// contribute to token totals or accounting.
+	CacheCreation5mTokens *int64
+	CacheCreation1hTokens *int64
+	TotalTokens           int64
+	TokenBreakdown        TokenBreakdown
+	ResponseServiceTier   string
+}
+
+// Clone copies optional token counts so usage snapshots can be mutated independently.
+func (d Detail) Clone() Detail {
+	if d.CacheCreation5mTokens != nil {
+		value := *d.CacheCreation5mTokens
+		d.CacheCreation5mTokens = &value
+	}
+	if d.CacheCreation1hTokens != nil {
+		value := *d.CacheCreation1hTokens
+		d.CacheCreation1hTokens = &value
+	}
+	return d
 }
 
 type requestedModelAliasContextKey struct{}
@@ -425,6 +444,7 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		m.mu.Unlock()
 		return
 	}
+	record.Detail = record.Detail.Clone()
 	m.queue = append(m.queue, queueItem{ctx: ctx, record: record})
 	m.mu.Unlock()
 	m.cond.Signal()
@@ -464,6 +484,7 @@ func (m *Manager) dispatch(item queueItem) {
 }
 
 func safeInvoke(plugin Plugin, ctx context.Context, record Record) {
+	record.Detail = record.Detail.Clone()
 	defer func() {
 		if r := recover(); r != nil {
 			log.Errorf("usage: plugin panic recovered: %v", r)
