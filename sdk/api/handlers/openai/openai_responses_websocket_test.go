@@ -6474,15 +6474,18 @@ func TestResponsesWebsocketReplaysImmediatelyAfterPinnedAuthFailure(t *testing.T
 		name            string
 		status          int
 		backupWebsocket bool
+		fullInput       bool
 	}{
 		{name: "unauthorized to websocket", status: http.StatusUnauthorized, backupWebsocket: true},
 		{name: "unauthorized to http", status: http.StatusUnauthorized, backupWebsocket: false},
 		{name: "rate limit to websocket", status: http.StatusTooManyRequests, backupWebsocket: true},
 		{name: "rate limit to http", status: http.StatusTooManyRequests, backupWebsocket: false},
+		{name: "full input rate limit to websocket", status: http.StatusTooManyRequests, backupWebsocket: true, fullInput: true},
+		{name: "full input rate limit to http", status: http.StatusTooManyRequests, backupWebsocket: false, fullInput: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			modelName := fmt.Sprintf("credential-failure-%d-%t-model", tc.status, tc.backupWebsocket)
+			modelName := fmt.Sprintf("credential-failure-%d-%t-%t-model", tc.status, tc.backupWebsocket, tc.fullInput)
 			selector := &orderedWebsocketSelector{order: []string{"auth-a", "auth-b"}}
 			executor := &websocketPinnedFailoverExecutor{failStatus: tc.status}
 			manager := coreauth.NewManager(nil, selector, nil)
@@ -6538,6 +6541,9 @@ func TestResponsesWebsocketReplaysImmediatelyAfterPinnedAuthFailure(t *testing.T
 			}
 
 			secondRequest := `{"type":"response.create","previous_response_id":"resp-auth-a-1","input":[{"type":"message","id":"msg-2"}]}`
+			if tc.fullInput {
+				secondRequest = fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1"},{"type":"message","id":"out-auth-a-1"},{"type":"message","id":"msg-2"}]}`, modelName)
+			}
 			if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(secondRequest)); errWrite != nil {
 				t.Fatalf("write second websocket message: %v", errWrite)
 			}

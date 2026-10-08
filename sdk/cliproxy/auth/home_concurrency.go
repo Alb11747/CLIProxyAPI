@@ -331,6 +331,23 @@ func ClaudeRateLimitHeaders(err error) http.Header {
 	}
 }
 
+// CodexRateLimitHeaders describes a pooled cooldown as one exhausted window.
+// Per-account secondary windows cannot describe when another account recovers.
+func CodexRateLimitHeaders(err error) http.Header {
+	var cooldown *modelCooldownError
+	if !errors.As(err, &cooldown) || cooldown == nil {
+		return nil
+	}
+	resetSeconds := cooldown.resetAt.Unix()
+	if cooldown.resetAt.Nanosecond() > 0 {
+		resetSeconds++
+	}
+	return http.Header{
+		"X-Codex-Primary-Used-Percent": {"100"},
+		"X-Codex-Primary-Reset-At":     {strconv.FormatInt(resetSeconds, 10)},
+	}
+}
+
 func safeRetryAfterHeader(retryAfter time.Duration) http.Header {
 	if retryAfter <= 0 {
 		return nil

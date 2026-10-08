@@ -246,9 +246,9 @@ func responsesWebsocketErrorStatus(errMsg *interfaces.ErrorMessage) int {
 // shouldExposeResponsesUpstreamError reports whether a terminal upstream error
 // must reach the downstream client.
 //
-// Only request-shape failures are exposed: the client can act on them and no
-// credential rotation or retry can make the request succeed. Credential, quota
-// and transport failures stay silent so the client simply reconnects and retries;
+// Request-shape failures and exhausted pools are exposed: the client can act on
+// them and no immediate credential rotation can make the request succeed.
+// Individual credential, quota and transport failures stay silent so the client reconnects and retries;
 // a fresh connection carries no server-side transcript, so reconnecting already
 // implies a full context resend.
 func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
@@ -256,6 +256,9 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 		return false
 	}
 	if coreauth.IsTerminalAuthError(errMsg.Error) {
+		return true
+	}
+	if len(coreauth.CodexRateLimitHeaders(errMsg.Error)) > 0 {
 		return true
 	}
 	return clienterror.IsRequestFault(responsesWebsocketErrorStatus(errMsg), errMsg.Error)
@@ -578,6 +581,7 @@ func websocketJSONPayloadsFromChunk(chunk []byte) [][]byte {
 }
 
 func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byte, error) {
+	errMsg = codexPooledCooldownMessage(errMsg)
 	status := http.StatusInternalServerError
 	errText := http.StatusText(status)
 	if errMsg != nil {

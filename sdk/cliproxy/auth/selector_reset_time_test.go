@@ -85,3 +85,16 @@ func TestClaudeRateLimitHeadersOnlyDescribePooledCooldown(t *testing.T) {
 		t.Fatalf("pool falsely attributed to one quota window: %q", got)
 	}
 }
+
+func TestCodexRateLimitHeadersOnlyDescribePooledCooldown(t *testing.T) {
+	t.Parallel()
+	if headers := CodexRateLimitHeaders(errors.New("upstream rate limit")); len(headers) != 0 {
+		t.Fatalf("unexpected pooled Codex headers: %v", headers)
+	}
+	err := newModelCooldownError("gpt-6.1-sol", "", time.Hour)
+	err.resetAt = time.Unix(1791451200, 123)
+	headers := CodexRateLimitHeaders(err)
+	if headers.Get("X-Codex-Primary-Reset-At") != "1791451201" || headers.Get("X-Codex-Primary-Used-Percent") != "100" || len(headers) != 2 {
+		t.Fatalf("invalid native pooled quota snapshot: %v", headers)
+	}
+}

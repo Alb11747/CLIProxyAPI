@@ -167,6 +167,11 @@ func quotaSignalRetentionRank(name string) int {
 	}
 }
 
+// IsCodexQuotaHeader identifies quota fields independently of transport headers.
+func IsCodexQuotaHeader(name string) bool {
+	return isQuotaSignalHeaderForProvider("codex", name)
+}
+
 func isQuotaSignalHeaderForProvider(provider, name string) bool {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	name = strings.ToLower(strings.TrimSpace(name))

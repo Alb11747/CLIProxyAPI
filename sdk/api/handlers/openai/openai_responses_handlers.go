@@ -865,7 +865,7 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	}
 }
 
-// isCodexResponsesClientRequest limits the alternate terminal event to official Codex clients.
+// Codex app-server uses its initializing client's name as its HTTP identity.
 func isCodexResponsesClientRequest(c *gin.Context) bool {
 	if c == nil || c.Request == nil {
 		return false
@@ -873,9 +873,12 @@ func isCodexResponsesClientRequest(c *gin.Context) bool {
 	if multiagentv2.IsCodexClientUserAgent(c.GetHeader("User-Agent")) {
 		return true
 	}
+	if strings.HasPrefix(c.GetHeader("User-Agent"), "T3 Code/") {
+		return true
+	}
 
 	switch originator := strings.ToLower(strings.TrimSpace(c.GetHeader("Originator"))); originator {
-	case "codex desktop", "codex-tui", "codex_cli_rs":
+	case "codex desktop", "codex-tui", "codex_cli_rs", "t3 code":
 		return true
 	default:
 		return strings.HasPrefix(originator, "codex desktop/") || strings.HasPrefix(originator, "codex-tui/") || strings.HasPrefix(originator, "codex_cli_rs/")
