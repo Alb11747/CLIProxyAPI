@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"runtime/debug"
 	"strings"
 
@@ -162,12 +163,15 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 	if sessionID == "" || sessionID == parentSessionID {
 		parentSessionID = ""
 	}
+	detail := record.Detail.Clone()
 	requestID := strings.TrimSpace(record.RequestID)
 	traceID := strings.TrimSpace(record.TraceID)
 	if traceID == "" {
 		traceID = strings.TrimSpace(logging.GetRequestID(ctx))
 	}
 	plugin.HandleUsage(ctx, pluginapi.UsageRecord{
+		ExecutionRequestID:  record.ExecutionRequestID,
+		Attempt:             record.Attempt,
 		RequestID:           requestID,
 		TraceID:             traceID,
 		Provider:            record.Provider,
@@ -197,15 +201,19 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 			Body:       record.Fail.Body,
 		},
 		Detail: pluginapi.UsageDetail{
-			InputTokens:         record.Detail.InputTokens,
-			OutputTokens:        record.Detail.OutputTokens,
-			ReasoningTokens:     record.Detail.ReasoningTokens,
-			CachedTokens:        record.Detail.CachedTokens,
-			CacheReadTokens:     record.Detail.CacheReadTokens,
-			CacheCreationTokens: record.Detail.CacheCreationTokens,
-			TotalTokens:         record.Detail.TotalTokens,
+			InputTokens:           record.Detail.InputTokens,
+			OutputTokens:          record.Detail.OutputTokens,
+			ReasoningTokens:       record.Detail.ReasoningTokens,
+			CachedTokens:          record.Detail.CachedTokens,
+			CacheReadTokens:       record.Detail.CacheReadTokens,
+			CacheCreationTokens:   record.Detail.CacheCreationTokens,
+			CacheCreation5mTokens: detail.CacheCreation5mTokens,
+			CacheCreation1hTokens: detail.CacheCreation1hTokens,
+			TotalTokens:           record.Detail.TotalTokens,
 		},
-		ResponseHeaders: cloneHeader(record.ResponseHeaders),
+		ResponseHeaders:           cloneHeader(record.ResponseHeaders),
+		ResponseHeadersCapturedAt: record.ResponseHeadersCapturedAt,
+		ResponseHeaderCapturedAt:  maps.Clone(record.ResponseHeaderCapturedAt),
 	})
 }
 

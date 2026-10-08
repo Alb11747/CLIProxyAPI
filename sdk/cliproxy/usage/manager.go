@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -22,6 +23,10 @@ const AutoServiceTier = "auto"
 
 // Record contains the usage statistics captured for a single provider request.
 type Record struct {
+	// ExecutionRequestID and Attempt identify the host lifecycle and credential
+	// selection, independently of the reporter RequestID below.
+	ExecutionRequestID string
+	Attempt            int
 	// RequestID uniquely identifies this specific model execution instance (UUID v4).
 	RequestID string
 	// TraceID identifies the parent inbound HTTP request when available (8-character hex).
@@ -66,7 +71,9 @@ type Record struct {
 	Fail        Failure
 	Detail      Detail
 	// ResponseHeaders stores a snapshot of upstream response headers for usage sinks.
-	ResponseHeaders http.Header
+	ResponseHeaders           http.Header
+	ResponseHeadersCapturedAt time.Time
+	ResponseHeaderCapturedAt  map[string]time.Time
 }
 
 // Failure holds HTTP failure metadata for an upstream request attempt.
@@ -83,9 +90,28 @@ type Detail struct {
 	CachedTokens        int64
 	CacheReadTokens     int64
 	CacheCreationTokens int64
-	TotalTokens         int64
-	TokenBreakdown      TokenBreakdown
-	ResponseServiceTier string
+	// CacheCreation5mTokens and CacheCreation1hTokens preserve explicitly reported
+	// Claude cache creation counts by TTL. Nil means unknown; zero is reported.
+	// Negative counts are retained for consumer validation. These fields do not
+	// contribute to token totals or accounting.
+	CacheCreation5mTokens *int64
+	CacheCreation1hTokens *int64
+	TotalTokens           int64
+	TokenBreakdown        TokenBreakdown
+	ResponseServiceTier   string
+}
+
+// Clone copies optional token counts so usage snapshots can be mutated independently.
+func (d Detail) Clone() Detail {
+	if d.CacheCreation5mTokens != nil {
+		value := *d.CacheCreation5mTokens
+		d.CacheCreation5mTokens = &value
+	}
+	if d.CacheCreation1hTokens != nil {
+		value := *d.CacheCreation1hTokens
+		d.CacheCreation1hTokens = &value
+	}
+	return d
 }
 
 type requestedModelAliasContextKey struct{}
@@ -391,6 +417,12 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 	if m == nil {
 		return
 	}
+	if record.ExecutionRequestID == "" {
+		record.ExecutionRequestID = executor.RequestExecutionID(ctx)
+	}
+	if record.Attempt == 0 {
+		record.Attempt = executor.SelectionAttempt(ctx)
+	}
 	if strings.TrimSpace(record.RequestID) == "" {
 		if reqID := ExecutionRequestIDFromContext(ctx); reqID != "" {
 			record.RequestID = reqID
@@ -412,6 +444,7 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		m.mu.Unlock()
 		return
 	}
+	record.Detail = record.Detail.Clone()
 	m.queue = append(m.queue, queueItem{ctx: ctx, record: record})
 	m.mu.Unlock()
 	m.cond.Signal()
@@ -451,6 +484,7 @@ func (m *Manager) dispatch(item queueItem) {
 }
 
 func safeInvoke(plugin Plugin, ctx context.Context, record Record) {
+	record.Detail = record.Detail.Clone()
 	defer func() {
 		if r := recover(); r != nil {
 			log.Errorf("usage: plugin panic recovered: %v", r)

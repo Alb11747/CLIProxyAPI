@@ -2,9 +2,11 @@ package logging
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type endpointKey struct{}
@@ -30,8 +32,10 @@ type responseStatusHolder struct {
 }
 
 type responseHeadersHolder struct {
-	mu      sync.RWMutex
-	headers http.Header
+	mu               sync.RWMutex
+	headers          http.Header
+	capturedAt       time.Time
+	headerCapturedAt map[string]time.Time
 }
 
 func WithEndpoint(ctx context.Context, endpoint string) context.Context {
@@ -113,6 +117,10 @@ func SetResponseStatus(ctx context.Context, status int) {
 }
 
 func SetResponseHeaders(ctx context.Context, headers http.Header) {
+	setResponseHeadersAt(ctx, headers, time.Now())
+}
+
+func setResponseHeadersAt(ctx context.Context, headers http.Header, capturedAt time.Time) {
 	if ctx == nil {
 		return
 	}
@@ -123,11 +131,20 @@ func SetResponseHeaders(ctx context.Context, headers http.Header) {
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	holder.headers = cloneHTTPHeader(headers)
+	holder.capturedAt = capturedAt
+	holder.headerCapturedAt = make(map[string]time.Time, len(headers))
+	for key := range headers {
+		holder.headerCapturedAt[key] = capturedAt
+	}
 }
 
 // MergeResponseHeaders adds headers observed after the initial HTTP response,
 // such as quota metadata delivered in a websocket event.
 func MergeResponseHeaders(ctx context.Context, headers http.Header) {
+	mergeResponseHeadersAt(ctx, headers, time.Now())
+}
+
+func mergeResponseHeadersAt(ctx context.Context, headers http.Header, capturedAt time.Time) {
 	if ctx == nil || len(headers) == 0 {
 		return
 	}
@@ -140,12 +157,16 @@ func MergeResponseHeaders(ctx context.Context, headers http.Header) {
 	if holder.headers == nil {
 		holder.headers = make(http.Header, len(headers))
 	}
+	if holder.headerCapturedAt == nil {
+		holder.headerCapturedAt = make(map[string]time.Time, len(headers))
+	}
 	for key, values := range headers {
 		canonicalKey := http.CanonicalHeaderKey(key)
 		if canonicalKey == "" {
 			continue
 		}
 		holder.headers[canonicalKey] = append([]string(nil), values...)
+		holder.headerCapturedAt[canonicalKey] = capturedAt
 	}
 }
 
@@ -171,6 +192,22 @@ func GetResponseHeaders(ctx context.Context) http.Header {
 	holder.mu.RLock()
 	defer holder.mu.RUnlock()
 	return cloneHTTPHeader(holder.headers)
+}
+
+// GetResponseHeadersSnapshot copies values and their capture times under the same
+// lock. A merged WebSocket quota value retains its own time; initial capture time
+// must not be treated as the capture time of every current value.
+func GetResponseHeadersSnapshot(ctx context.Context) (http.Header, time.Time, map[string]time.Time) {
+	if ctx == nil {
+		return nil, time.Time{}, nil
+	}
+	holder, ok := ctx.Value(responseHeadersKey{}).(*responseHeadersHolder)
+	if !ok || holder == nil {
+		return nil, time.Time{}, nil
+	}
+	holder.mu.RLock()
+	defer holder.mu.RUnlock()
+	return cloneHTTPHeader(holder.headers), holder.capturedAt, maps.Clone(holder.headerCapturedAt)
 }
 
 func cloneHTTPHeader(src http.Header) http.Header {

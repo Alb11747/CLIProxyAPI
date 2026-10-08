@@ -17,6 +17,8 @@ const (
 	// Version 6 preserves raw JSON bodies for plugin management responses.
 	// Plugins that still require HTML entity escaping on JSON response strings
 	// should keep schema_version < 6.
+	// Optional scheduler/usage observation fields are additive at schema 6;
+	// they do not change native ABI or version-gated RPC behavior.
 	SchemaVersion uint32 = 6
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.

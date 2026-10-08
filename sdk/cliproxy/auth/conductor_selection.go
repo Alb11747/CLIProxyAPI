@@ -14,6 +14,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -456,16 +457,14 @@ func (m *Manager) Selector() Selector {
 }
 
 // LookupSessionAffinity observes the current session affinity binding without side effects.
+// It observes the builtin selector even with a plugin scheduler installed; the
+// binding is historical state, not a prediction of the plugin's next selection.
 // It returns (auth, status) where status can be "bound", "unbound", "ambiguous", or "unsupported".
 func (m *Manager) LookupSessionAffinity(provider, model, sessionID string) (*Auth, string) {
 	if m == nil {
 		return nil, "unsupported"
 	}
 	m.mu.RLock()
-	if m.pluginScheduler != nil {
-		m.mu.RUnlock()
-		return nil, "unsupported"
-	}
 	sel := m.selector
 	authProviderMap := make(map[string]string, len(m.auths))
 	for id, a := range m.auths {
@@ -1011,12 +1010,27 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		requestProvider = ""
 	}
 	req := pluginapi.SchedulerPickRequest{
+		RequestID:  cliproxyexecutor.RequestExecutionID(ctx),
+		Attempt:    cliproxyexecutor.SelectionAttempt(ctx),
 		Provider:   requestProvider,
 		Providers:  schedulerProviders(providerKey, providers),
 		Model:      model,
 		Stream:     opts.Stream,
 		Options:    schedulerOptions(opts),
 		Candidates: schedulerAuthCandidates(candidates),
+	}
+	// Use the already-enriched canonical identity. Do not run the selector or
+	// prompt-prefix matcher to discover an identity just for observation.
+	sessionID, _ := opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey].(string)
+	if sessionID == "" {
+		if info, ok := cliproxysession.ExtractSessionInfo(opts.Headers, nil, opts.Metadata); ok {
+			sessionID = info.SessionID
+		}
+	}
+	boundAuth, affinityStatus := m.LookupSessionAffinity(providerKey, model, sessionID)
+	req.HostAffinityStatus = affinityStatus
+	if boundAuth != nil {
+		req.HostAffinityAuthID = boundAuth.ID
 	}
 	resp, handled, errPick := scheduler.PickAuth(ctx, req)
 	if errPick != nil {

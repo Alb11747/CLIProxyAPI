@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,8 @@ import (
 )
 
 type UsageReporter struct {
+	executionRequestID  string
+	attempt             int
 	requestID           string
 	traceID             string
 	provider            string
@@ -114,22 +117,24 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 		traceID = internallogging.GetRequestID(ctx)
 	}
 	reporter := &UsageReporter{
-		requestID:       uuid.NewString(),
-		traceID:         traceID,
-		provider:        provider,
-		baseURL:         baseURL,
-		model:           model,
-		alias:           strings.TrimSpace(alias),
-		requestedAt:     time.Now(),
-		apiKey:          apiKey,
-		sessionID:       sessionID,
-		parentSessionID: parentSessionID,
-		source:          resolveUsageSource(auth, apiKey),
-		authType:        resolveUsageAuthType(auth),
-		reasoning:       usage.ReasoningEffortFromContext(ctx),
-		serviceTier:     usage.ServiceTierFromContext(ctx),
-		generate:        usage.GenerateFromContext(ctx),
-		stream:          usage.StreamFromContext(ctx),
+		executionRequestID: cliproxyexecutor.RequestExecutionID(ctx),
+		attempt:            cliproxyexecutor.SelectionAttempt(ctx),
+		requestID:          uuid.NewString(),
+		traceID:            traceID,
+		provider:           provider,
+		baseURL:            baseURL,
+		model:              model,
+		alias:              strings.TrimSpace(alias),
+		requestedAt:        time.Now(),
+		apiKey:             apiKey,
+		sessionID:          sessionID,
+		parentSessionID:    parentSessionID,
+		source:             resolveUsageSource(auth, apiKey),
+		authType:           resolveUsageAuthType(auth),
+		reasoning:          usage.ReasoningEffortFromContext(ctx),
+		serviceTier:        usage.ServiceTierFromContext(ctx),
+		generate:           usage.GenerateFromContext(ctx),
+		stream:             usage.StreamFromContext(ctx),
 	}
 	if auth != nil {
 		reporter.authID = auth.ID
@@ -568,7 +573,7 @@ func (r *UsageReporter) publishAttemptRecord(ctx context.Context, record usage.R
 }
 
 func (r *UsageReporter) publishRecord(ctx context.Context, record usage.Record) {
-	record.ResponseHeaders = internallogging.GetResponseHeaders(ctx)
+	record.ResponseHeaders, record.ResponseHeadersCapturedAt, record.ResponseHeaderCapturedAt = internallogging.GetResponseHeadersSnapshot(ctx)
 	usage.PublishRecord(ctx, record)
 }
 
@@ -610,6 +615,8 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		responseModel = r.ResponseModel()
 	}
 	return usage.Record{
+		ExecutionRequestID:  r.executionRequestID,
+		Attempt:             r.attempt,
 		RequestID:           r.requestID,
 		TraceID:             r.traceID,
 		Provider:            r.provider,
@@ -636,7 +643,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		TTFT:                r.ttftDuration(),
 		Failed:              failed,
 		Fail:                fail,
-		Detail:              detail,
+		Detail:              detail.Clone(),
 	}
 }
 
@@ -832,7 +839,7 @@ func (b *StreamUsageBuffer) Observe(detail usage.Detail, ok bool) {
 	responseServiceTier := strings.TrimSpace(detail.ResponseServiceTier)
 	if responseServiceTier == "" || hasNonZeroTokenUsage(detail) {
 		preservedTier := b.detail.ResponseServiceTier
-		b.detail = detail
+		b.detail = detail.Clone()
 		if b.detail.ResponseServiceTier == "" {
 			b.detail.ResponseServiceTier = preservedTier
 		}
@@ -929,7 +936,7 @@ func (b *StreamUsageBuffer) Detail() (usage.Detail, bool) {
 	if b == nil || !b.ok {
 		return usage.Detail{}, false
 	}
-	return b.detail, true
+	return b.detail.Clone(), true
 }
 
 // ResponseModel returns the latest model observed in the stream buffer.
@@ -1140,12 +1147,14 @@ func parseClaudeUsageNode(usageNode gjson.Result) usage.Detail {
 		nonReasoningOutput = 0
 	}
 	detail := usage.Detail{
-		InputTokens:         usageNode.Get("input_tokens").Int(),
-		OutputTokens:        rawOutputTokens,
-		ReasoningTokens:     reasoningTokens,
-		CachedTokens:        cacheReadTokens,
-		CacheReadTokens:     cacheReadTokens,
-		CacheCreationTokens: cacheCreationTokens,
+		InputTokens:           usageNode.Get("input_tokens").Int(),
+		OutputTokens:          rawOutputTokens,
+		ReasoningTokens:       reasoningTokens,
+		CachedTokens:          cacheReadTokens,
+		CacheReadTokens:       cacheReadTokens,
+		CacheCreationTokens:   cacheCreationTokens,
+		CacheCreation5mTokens: optionalReportedTokenCount(usageNode.Get("cache_creation.ephemeral_5m_input_tokens")),
+		CacheCreation1hTokens: optionalReportedTokenCount(usageNode.Get("cache_creation.ephemeral_1h_input_tokens")),
 	}
 	if detail.CachedTokens == 0 {
 		detail.CachedTokens = detail.CacheCreationTokens
@@ -1162,6 +1171,20 @@ func parseClaudeUsageNode(usageNode gjson.Result) usage.Detail {
 		detail.TotalTokens,
 	)
 	return detail
+}
+
+// optionalReportedTokenCount accepts only representable JSON integers. Missing,
+// null, malformed, and out-of-range values stay unknown instead of becoming zero.
+// Negative integers remain raw observations for consumer validation.
+func optionalReportedTokenCount(node gjson.Result) *int64 {
+	if node.Type != gjson.Number {
+		return nil
+	}
+	value, err := strconv.ParseInt(node.Raw, 10, 64)
+	if err != nil {
+		return nil
+	}
+	return &value
 }
 
 func parseGeminiFamilyUsageDetail(node gjson.Result) usage.Detail {
