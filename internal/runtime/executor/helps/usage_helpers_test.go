@@ -51,6 +51,19 @@ func TestParseOpenAIUsageChatCompletions(t *testing.T) {
 	}
 }
 
+func TestUsageReporterKeepsSelectionSnapshotForAdditionalModels(t *testing.T) {
+	ctx := cliproxyexecutor.NextSelectionAttempt(cliproxyexecutor.WithRequestExecutionID(context.Background(), "lifecycle"))
+	reporter := NewUsageReporter(ctx, "codex", "main", nil)
+	// Later selections must not change the original reporter's snapshot.
+	_ = cliproxyexecutor.NextSelectionAttempt(ctx)
+	main := reporter.buildRecord(usage.Detail{InputTokens: 1}, false)
+	extra, ok := reporter.buildAdditionalModelRecord("side-model", usage.Detail{InputTokens: 2})
+	if !ok || main.ExecutionRequestID != "lifecycle" || extra.ExecutionRequestID != main.ExecutionRequestID ||
+		main.Attempt != 1 || extra.Attempt != 1 || main.RequestID == extra.RequestID || main.RequestID == "lifecycle" || extra.RequestID == "lifecycle" {
+		t.Fatalf("reporter snapshots = %#v %#v", main, extra)
+	}
+}
+
 func TestParseOpenAIUsageResponses(t *testing.T) {
 	data := []byte(`{"service_tier":"default","usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":7},"output_tokens_details":{"reasoning_tokens":9}}}`)
 	detail := ParseOpenAIUsage(data)

@@ -1408,7 +1408,7 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 		for _, cand := range candidates {
 			bounded := cliproxysession.BoundSessionIdentity(cand)
 			key := candProvider + "::" + bounded + "::" + modelKey
-			if authID, ok := s.cache.Get(key); ok && authID != "" {
+			if authID, ok := s.cache.Peek(key); ok && authID != "" {
 				if authFilter != nil && !authFilter(authID) {
 					continue
 				}
@@ -1419,7 +1419,7 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 
 	if s.matcher != nil {
 		for _, cand := range candidates {
-			if authIDs, ns, ok := s.matcher.LookupSession(cand); ok && len(authIDs) > 0 {
+			if authIDs, ns, ok := s.matcher.PeekSession(cand); ok && len(authIDs) > 0 {
 				nsProvider, nsModel, _, okParse := parseLCPNamespace(ns)
 				matchesNS := true
 				if okParse {

@@ -484,6 +484,17 @@ type ModelRouter interface {
 
 // SchedulerPickRequest describes the routing context offered to a scheduler plugin.
 type SchedulerPickRequest struct {
+	// RequestID is the host lifecycle ID shared with interception and completion.
+	// Empty means this path has no lifecycle ID; it is never a usage reporter ID.
+	RequestID string
+	// Attempt is the one-based credential-selection ordinal, or zero if unknown.
+	// Model fallbacks and transport retries within a selection share this ordinal.
+	Attempt int
+	// HostAffinityAuthID is the observed builtin binding, independent of eligibility.
+	HostAffinityAuthID string
+	// HostAffinityStatus is bound, unbound, ambiguous, or unsupported. This snapshot
+	// neither selects an auth nor refreshes, removes, or creates cache entries.
+	HostAffinityStatus string
 	// Plugin is the metadata of the plugin being executed.
 	Plugin Metadata
 	// Provider is the primary provider key requested by the route.
@@ -1484,6 +1495,12 @@ type ManagementResponse struct {
 
 // UsageRecord describes request usage and billing metadata.
 type UsageRecord struct {
+	// ExecutionRequestID is the host lifecycle ID shared with scheduler picks,
+	// interception and completion. Empty means unknown, distinct from RequestID.
+	ExecutionRequestID string
+	// Attempt is the credential-selection ordinal, matching SchedulerPickRequest.
+	// Internal model/transport retries can share it; zero means unknown.
+	Attempt int
 	// RequestID uniquely identifies this specific model execution instance (UUID v4).
 	RequestID string
 	// TraceID identifies the parent inbound HTTP request when available (8-character hex).
@@ -1539,6 +1556,13 @@ type UsageRecord struct {
 	Detail UsageDetail
 	// ResponseHeaders contains selected upstream response headers.
 	ResponseHeaders http.Header
+	// ResponseHeadersCapturedAt is when the host captured the initial upstream
+	// headers, not usage publication or upstream settlement time. Zero means unknown.
+	ResponseHeadersCapturedAt time.Time
+	// ResponseHeaderCapturedAt maps each current header key to its last capture
+	// time. WebSocket quota merges can differ from the initial capture time.
+	// Missing keys have unknown capture times.
+	ResponseHeaderCapturedAt map[string]time.Time
 }
 
 // UsageFailure describes an upstream or executor failure.

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 )
@@ -328,13 +329,25 @@ func TestGenericWebsocketEntryPointDoesNotObserveCodexQuota(t *testing.T) {
 func TestMergeWebsocketQuotaHeaders(t *testing.T) {
 	ctx := internallogging.WithResponseHeadersHolder(context.Background())
 	internallogging.SetResponseHeaders(ctx, http.Header{"X-Request-Id": []string{"req-1"}})
-	internallogging.MergeResponseHeaders(ctx, ParseCodexQuotaEventHeaders([]byte(`{
+	beforeMerge := time.Now()
+	AppendCodexAPIWebsocketResponse(ctx, nil, []byte(`{
 		"type":"codex.rate_limits",
 		"rate_limits":{"primary":{"used_percent":2,"window_minutes":10080,"reset_at":1782951970}},
 		"metered_limit_name":"codex_bengalfox"
-	}`)))
+	}`))
+	afterMerge := time.Now()
 	headers := internallogging.GetResponseHeaders(ctx)
 	if headers.Get("X-Request-Id") != "req-1" || headers.Get("X-Codex-Active-Limit") != "codex_bengalfox" {
 		t.Fatalf("merged response headers = %#v", headers)
+	}
+	_, initialCapture, captures := internallogging.GetResponseHeadersSnapshot(ctx)
+	if initialCapture.IsZero() || !captures["X-Request-Id"].Equal(initialCapture) {
+		t.Fatalf("initial capture = %v %v", initialCapture, captures)
+	}
+	for _, key := range []string{"X-Codex-Active-Limit", "X-Codex-Primary-Used-Percent"} {
+		at := captures[key]
+		if at.Before(beforeMerge) || at.After(afterMerge) {
+			t.Fatalf("%s quota capture = %v, outside [%v, %v]", key, at, beforeMerge, afterMerge)
+		}
 	}
 }

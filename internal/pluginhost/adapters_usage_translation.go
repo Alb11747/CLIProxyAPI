@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"runtime/debug"
 	"strings"
 
@@ -168,6 +169,8 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 		traceID = strings.TrimSpace(logging.GetRequestID(ctx))
 	}
 	plugin.HandleUsage(ctx, pluginapi.UsageRecord{
+		ExecutionRequestID:  record.ExecutionRequestID,
+		Attempt:             record.Attempt,
 		RequestID:           requestID,
 		TraceID:             traceID,
 		Provider:            record.Provider,
@@ -205,7 +208,9 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 			CacheCreationTokens: record.Detail.CacheCreationTokens,
 			TotalTokens:         record.Detail.TotalTokens,
 		},
-		ResponseHeaders: cloneHeader(record.ResponseHeaders),
+		ResponseHeaders:           cloneHeader(record.ResponseHeaders),
+		ResponseHeadersCapturedAt: record.ResponseHeadersCapturedAt,
+		ResponseHeaderCapturedAt:  maps.Clone(record.ResponseHeaderCapturedAt),
 	})
 }
 

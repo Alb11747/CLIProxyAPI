@@ -1034,9 +1034,19 @@ func (m *MerklePrefixMatcher) Clear() {
 	m.mu.Unlock()
 }
 
-// LookupSession observes the bound authIDs for an LCP sessionID without side effects or TTL refresh.
+// LookupSession observes the bound authIDs for an LCP sessionID without TTL refresh.
 // It skips expired groups and cleans them up, returning all distinct active authIDs.
 func (m *MerklePrefixMatcher) LookupSession(sessionID string) (authIDs []string, namespace string, ok bool) {
+	return m.lookupSession(sessionID, true)
+}
+
+// PeekSession observes an existing LCP binding without cleaning expired groups,
+// refreshing TTL, advancing access generations, or changing eviction order.
+func (m *MerklePrefixMatcher) PeekSession(sessionID string) (authIDs []string, namespace string, ok bool) {
+	return m.lookupSession(sessionID, false)
+}
+
+func (m *MerklePrefixMatcher) lookupSession(sessionID string, cleanup bool) (authIDs []string, namespace string, ok bool) {
 	if m == nil || sessionID == "" {
 		return nil, "", false
 	}
@@ -1063,8 +1073,10 @@ func (m *MerklePrefixMatcher) LookupSession(sessionID string) (authIDs []string,
 		}
 	}
 
-	for _, exp := range expired {
-		m.removeGroupLocked(exp)
+	if cleanup {
+		for _, exp := range expired {
+			m.removeGroupLocked(exp)
+		}
 	}
 
 	if len(active) == 0 {

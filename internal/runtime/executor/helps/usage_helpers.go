@@ -26,6 +26,8 @@ import (
 )
 
 type UsageReporter struct {
+	executionRequestID  string
+	attempt             int
 	requestID           string
 	traceID             string
 	provider            string
@@ -114,22 +116,24 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 		traceID = internallogging.GetRequestID(ctx)
 	}
 	reporter := &UsageReporter{
-		requestID:       uuid.NewString(),
-		traceID:         traceID,
-		provider:        provider,
-		baseURL:         baseURL,
-		model:           model,
-		alias:           strings.TrimSpace(alias),
-		requestedAt:     time.Now(),
-		apiKey:          apiKey,
-		sessionID:       sessionID,
-		parentSessionID: parentSessionID,
-		source:          resolveUsageSource(auth, apiKey),
-		authType:        resolveUsageAuthType(auth),
-		reasoning:       usage.ReasoningEffortFromContext(ctx),
-		serviceTier:     usage.ServiceTierFromContext(ctx),
-		generate:        usage.GenerateFromContext(ctx),
-		stream:          usage.StreamFromContext(ctx),
+		executionRequestID: cliproxyexecutor.RequestExecutionID(ctx),
+		attempt:            cliproxyexecutor.SelectionAttempt(ctx),
+		requestID:          uuid.NewString(),
+		traceID:            traceID,
+		provider:           provider,
+		baseURL:            baseURL,
+		model:              model,
+		alias:              strings.TrimSpace(alias),
+		requestedAt:        time.Now(),
+		apiKey:             apiKey,
+		sessionID:          sessionID,
+		parentSessionID:    parentSessionID,
+		source:             resolveUsageSource(auth, apiKey),
+		authType:           resolveUsageAuthType(auth),
+		reasoning:          usage.ReasoningEffortFromContext(ctx),
+		serviceTier:        usage.ServiceTierFromContext(ctx),
+		generate:           usage.GenerateFromContext(ctx),
+		stream:             usage.StreamFromContext(ctx),
 	}
 	if auth != nil {
 		reporter.authID = auth.ID
@@ -568,7 +572,7 @@ func (r *UsageReporter) publishAttemptRecord(ctx context.Context, record usage.R
 }
 
 func (r *UsageReporter) publishRecord(ctx context.Context, record usage.Record) {
-	record.ResponseHeaders = internallogging.GetResponseHeaders(ctx)
+	record.ResponseHeaders, record.ResponseHeadersCapturedAt, record.ResponseHeaderCapturedAt = internallogging.GetResponseHeadersSnapshot(ctx)
 	usage.PublishRecord(ctx, record)
 }
 
@@ -610,6 +614,8 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		responseModel = r.ResponseModel()
 	}
 	return usage.Record{
+		ExecutionRequestID:  r.executionRequestID,
+		Attempt:             r.attempt,
 		RequestID:           r.requestID,
 		TraceID:             r.traceID,
 		Provider:            r.provider,
