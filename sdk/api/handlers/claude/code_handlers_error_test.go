@@ -280,6 +280,10 @@ func TestWriteClaudeErrorResponse_IncludesRetryAfterForModelCooldownDefaultSetti
 	if got := recorder.Header().Get("Retry-After"); got != "20" {
 		t.Fatalf("Retry-After = %q, want 20", got)
 	}
+	message := gjson.GetBytes(recorder.Body.Bytes(), "error.message").String()
+	if !strings.Contains(message, "earliest reset at ") || !strings.Contains(message, "(in 20s)") {
+		t.Fatalf("Claude-visible message omits reset time: %q", message)
+	}
 }
 
 func TestPendingClaudeStreamErrorUsesBufferedError(t *testing.T) {

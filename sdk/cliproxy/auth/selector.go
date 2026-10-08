@@ -83,6 +83,7 @@ const (
 type modelCooldownError struct {
 	model    string
 	resetIn  time.Duration
+	resetAt  time.Time
 	provider string
 	cause    error
 }
@@ -104,6 +105,7 @@ func newModelCooldownErrorWithCause(model, provider string, resetIn time.Duratio
 		model:    model,
 		provider: provider,
 		resetIn:  resetIn,
+		resetAt:  time.Now().Add(resetIn),
 		cause:    cause,
 	}
 }
@@ -138,12 +140,16 @@ func (e *modelCooldownError) Error() string {
 	} else {
 		displayDuration = displayDuration.Round(time.Second)
 	}
+	// CLI clients display only message, so include the earliest reset there as
+	// well as in structured fields. Keep the timestamp fixed when rendered again.
+	message += fmt.Sprintf("; earliest reset at %s (in %s)", e.resetAt.Local().Format("2006-01-02 15:04:05 MST"), displayDuration)
 	errorBody := map[string]any{
 		"code":          "model_cooldown",
 		"message":       message,
 		"model":         e.model,
 		"reset_time":    displayDuration.String(),
 		"reset_seconds": resetSeconds,
+		"reset_at":      e.resetAt.UTC().Format(time.RFC3339),
 	}
 	if e.provider != "" {
 		errorBody["provider"] = e.provider
