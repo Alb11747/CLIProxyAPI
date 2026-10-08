@@ -214,29 +214,48 @@ func (h *Handler) APICall(c *gin.Context) {
 	}
 	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
 
-	resp, errDo := httpClient.Do(req)
-	if errDo != nil {
-		log.WithError(errDo).Debug("management APICall request failed")
-		c.JSON(http.StatusBadGateway, gin.H{"error": "request failed"})
-		return
+	cacheable := auth != nil && isUsageCheck(method, urlStr, body.Data)
+	if cacheable {
+		// A disconnected caller must not cancel the upstream read shared with
+		// other clients. The management client's timeout still bounds the load.
+		req = req.Clone(context.WithoutCancel(req.Context()))
 	}
-	defer func() {
-		if errClose := resp.Body.Close(); errClose != nil {
-			log.Errorf("response body close error: %v", errClose)
+	load := func() (apiCallResponse, error) {
+		resp, errDo := httpClient.Do(req)
+		if errDo != nil {
+			log.WithError(errDo).Debug("management APICall request failed")
+			return apiCallResponse{}, errors.New("request failed")
 		}
-	}()
-
-	respBody, errReadAll := io.ReadAll(resp.Body)
-	if errReadAll != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read response"})
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				log.Errorf("response body close error: %v", errClose)
+			}
+		}()
+		respBody, errReadAll := io.ReadAll(resp.Body)
+		if errReadAll != nil {
+			return apiCallResponse{}, errors.New("failed to read response")
+		}
+		return apiCallResponse{StatusCode: resp.StatusCode, Header: resp.Header, Body: string(respBody)}, nil
+	}
+	var response apiCallResponse
+	var errCall error
+	if cacheable {
+		// Include the resolved credentials and request options, but retain only a
+		// digest so neither account results nor tokens leak across cache keys.
+		globalProxy := ""
+		if h.cfg != nil {
+			globalProxy = h.cfg.ProxyURL
+		}
+		key := usageCheckKey(auth.ID, auth.ProxyURL, globalProxy, body, req.Header, req.Host)
+		response, errCall = h.usageChecks.get(c.Request.Context(), key, load)
+	} else {
+		response, errCall = load()
+	}
+	if errCall != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": errCall.Error()})
 		return
 	}
-
-	c.JSON(http.StatusOK, apiCallResponse{
-		StatusCode: resp.StatusCode,
-		Header:     resp.Header,
-		Body:       string(respBody),
-	})
+	c.JSON(http.StatusOK, response)
 }
 
 func firstNonEmptyString(values ...*string) string {
