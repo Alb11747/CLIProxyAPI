@@ -312,6 +312,25 @@ func SafeResponseHeaders(err error) http.Header {
 	return nil
 }
 
+// ClaudeRateLimitHeaders exposes the pooled cooldown through Claude's native
+// rate-limit protocol. No representative claim is reported: the pool can be
+// blocked by different subscription windows on different accounts.
+func ClaudeRateLimitHeaders(err error) http.Header {
+	var cooldown *modelCooldownError
+	if !errors.As(err, &cooldown) || cooldown == nil {
+		return nil
+	}
+	resetSeconds := cooldown.resetAt.Unix()
+	if cooldown.resetAt.Nanosecond() > 0 {
+		resetSeconds++
+	}
+	return http.Header{
+		"Anthropic-Ratelimit-Unified-Status":         {"rejected"},
+		"Anthropic-Ratelimit-Unified-Reset":          {strconv.FormatInt(resetSeconds, 10)},
+		"Anthropic-Ratelimit-Unified-Overage-Status": {"rejected"},
+	}
+}
+
 func safeRetryAfterHeader(retryAfter time.Duration) http.Header {
 	if retryAfter <= 0 {
 		return nil

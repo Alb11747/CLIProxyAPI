@@ -69,3 +69,19 @@ func TestModelCooldownResetSurvivesRenderingAndModelRestore(t *testing.T) {
 		t.Fatalf("restored reset = %s", restored.Error())
 	}
 }
+
+func TestClaudeRateLimitHeadersOnlyDescribePooledCooldown(t *testing.T) {
+	t.Parallel()
+	if headers := ClaudeRateLimitHeaders(errors.New("upstream rate limit")); len(headers) != 0 {
+		t.Fatalf("unexpected native rate-limit headers for an unclassified error: %v", headers)
+	}
+	err := newModelCooldownError("claude-opus-5-5", "", time.Hour)
+	err.resetAt = time.Unix(1791451200, 123)
+	headers := ClaudeRateLimitHeaders(err)
+	if got := headers.Get("Anthropic-Ratelimit-Unified-Reset"); got != "1791451201" {
+		t.Fatalf("native pooled reset = %q, want rounded-up 1791451201", got)
+	}
+	if got := headers.Get("Anthropic-Ratelimit-Unified-Representative-Claim"); got != "" {
+		t.Fatalf("pool falsely attributed to one quota window: %q", got)
+	}
+}

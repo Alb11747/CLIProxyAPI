@@ -542,7 +542,9 @@ func getAvailableAuthsWithPriorityMode(auths []*Auth, provider, model string, no
 			if resetIn < 0 {
 				resetIn = 0
 			}
-			return nil, newModelCooldownError(model, providerForError, resetIn)
+			cooldown := newModelCooldownError(model, providerForError, resetIn)
+			cooldown.resetAt = earliest
+			return nil, cooldown
 		}
 		return nil, newAuthUnavailableError(earliest, now)
 	}

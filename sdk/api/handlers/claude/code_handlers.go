@@ -402,11 +402,6 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		_, _ = c.Writer.Write(body)
 		return
 	}
-	if msg != nil && msg.Error != nil {
-		for _, value := range coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After") {
-			c.Writer.Header().Add("Retry-After", value)
-		}
-	}
 	if msg != nil && msg.Addon != nil && handlers.PassthroughHeadersEnabled(h.Cfg) {
 		for key, values := range msg.Addon {
 			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
@@ -415,6 +410,27 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 			c.Writer.Header().Del(key)
 			for _, value := range values {
 				c.Writer.Header().Add(key, value)
+			}
+		}
+	}
+	if msg != nil && msg.Error != nil {
+		if values := coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After"); len(values) > 0 {
+			c.Writer.Header().Del("Retry-After")
+			for _, value := range values {
+				c.Writer.Header().Add("Retry-After", value)
+			}
+		}
+		if nativeHeaders := coreauth.ClaudeRateLimitHeaders(msg.Error); len(nativeHeaders) > 0 {
+			// The last attempted account cannot describe when the pool recovers.
+			for key := range c.Writer.Header() {
+				if strings.HasPrefix(strings.ToLower(key), "anthropic-ratelimit-unified-") {
+					c.Writer.Header().Del(key)
+				}
+			}
+			for key, values := range nativeHeaders {
+				for _, value := range values {
+					c.Writer.Header().Add(key, value)
+				}
 			}
 		}
 	}

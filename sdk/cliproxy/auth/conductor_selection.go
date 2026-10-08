@@ -546,6 +546,53 @@ func (m *Manager) SetRoundTripperProvider(p RoundTripperProvider) {
 	m.mu.Unlock()
 }
 
+// A newly exhausted pool must report its reset on the request that discovered
+// it, rather than requiring another request to get a selection cooldown error.
+func (m *Manager) pooledCooldownAfterRateLimit(ctx context.Context, providers []string, routeModel string, opts cliproxyexecutor.Options, err error) error {
+	if statusCodeFromError(err) != http.StatusTooManyRequests || m.HomeEnabled() {
+		return err
+	}
+	var existing *modelCooldownError
+	if errors.As(err, &existing) {
+		return err
+	}
+	providerSet := make(map[string]struct{}, len(providers))
+	for _, provider := range providers {
+		if key := canonicalSchedulingProvider(provider); key != "" {
+			providerSet[key] = struct{}{}
+		}
+	}
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
+	registryRef := registry.GetGlobalRegistry()
+	m.mu.RLock()
+	candidates := make([]*Auth, 0, len(m.auths))
+	for _, auth := range m.auths {
+		if auth == nil || auth.Disabled || auth.Status == StatusDisabled || !eligibility.allows(auth) {
+			continue
+		}
+		if pinnedAuthID != "" && auth.ID != pinnedAuthID {
+			continue
+		}
+		providerKey := executorKeyFromAuth(auth)
+		if _, ok := providerSet[providerKey]; !ok {
+			continue
+		}
+		if _, ok := m.executorLocked(providerKey); !ok || !m.authSupportsRouteModel(registryRef, auth, routeModel) {
+			continue
+		}
+		candidates = append(candidates, auth.Clone())
+	}
+	m.mu.RUnlock()
+	_, poolErr := m.availableAuthsForRouteModel(candidates, "mixed", routeModel, time.Now())
+	var cooldown *modelCooldownError
+	if !errors.As(poolErr, &cooldown) {
+		return err
+	}
+	cooldown.cause = err
+	return cooldown
+}
+
 func (m *Manager) availableAuthsForRouteModel(auths []*Auth, provider, routeModel string, now time.Time) ([]*Auth, error) {
 	return m.availableAuthsForRouteModelWithPriorityMode(auths, provider, routeModel, now, false)
 }
@@ -596,7 +643,9 @@ func (m *Manager) availableAuthsForRouteModelWithPriorityMode(auths []*Auth, pro
 			if resetIn < 0 {
 				resetIn = 0
 			}
-			return nil, newModelCooldownErrorWithCause(routeModel, providerForError, resetIn, lastCandidateErr)
+			cooldown := newModelCooldownErrorWithCause(routeModel, providerForError, resetIn, lastCandidateErr)
+			cooldown.resetAt = earliest
+			return nil, cooldown
 		}
 		if unauthorizedCount == len(auths) && len(auths) > 0 {
 			terminalCause := latestUnauthorizedCandidateError(auths)
