@@ -1851,6 +1851,28 @@ func isExplicitPromptCacheMode(payloads ...[]byte) bool {
 	return false
 }
 
+// promptCacheModeHeader lets a client that cannot add prompt_cache_options to
+// its body (Claude Code through the Agent SDK) opt into explicit mode per
+// request. T3 Code sends it with DISABLE_PROMPT_CACHING for a compaction whose
+// cache has expired, so a markerless request stays uncached instead of getting
+// default breakpoints. The header is never forwarded upstream.
+const promptCacheModeHeader = "X-CPA-Prompt-Cache-Mode"
+
+// applyPromptCacheModeHeader copies an explicit promptCacheModeHeader into the
+// payload's prompt_cache_options, which every later step already honors and
+// stripPromptCacheOptions removes before the request leaves the proxy.
+func applyPromptCacheModeHeader(headers http.Header, payload []byte) []byte {
+	if !strings.EqualFold(strings.TrimSpace(headers.Get(promptCacheModeHeader)), "explicit") ||
+		isExplicitPromptCacheMode(payload) {
+		return payload
+	}
+	updated, err := sjson.SetBytes(payload, "prompt_cache_options.mode", "explicit")
+	if err != nil {
+		return payload
+	}
+	return updated
+}
+
 type explicitPromptCacheModeContextKey struct{}
 
 func withExplicitPromptCacheMode(ctx context.Context, explicit bool) context.Context {
