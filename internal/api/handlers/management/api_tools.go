@@ -15,6 +15,7 @@ import (
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -208,6 +209,7 @@ func (h *Handler) APICall(c *gin.Context) {
 	if hostOverride != "" {
 		req.Host = hostOverride
 	}
+	applyClaudeUsageUserAgent(req, auth, h.cfg)
 
 	httpClient := &http.Client{
 		Timeout: defaultAPICallTimeout,
@@ -256,6 +258,17 @@ func (h *Handler) APICall(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, response)
+}
+
+func applyClaudeUsageUserAgent(req *http.Request, auth *coreauth.Auth, cfg *config.Config) {
+	if auth == nil || !strings.EqualFold(auth.Provider, "claude") ||
+		req.Method != http.MethodGet || req.URL.String() != "https://api.anthropic.com/api/oauth/usage" ||
+		req.Body != nil || req.Host != req.URL.Host || req.Header.Get("User-Agent") != "" {
+		return
+	}
+	// This endpoint accepts the usage client's claude-code identity; generic Go
+	// and inference claude-cli identities can receive persistent HTTP 429s.
+	req.Header.Set("User-Agent", "claude-code/"+helps.DefaultClaudeVersion(cfg))
 }
 
 func firstNonEmptyString(values ...*string) string {
