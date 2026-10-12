@@ -237,6 +237,17 @@ func (h *Handler) APICall(c *gin.Context) {
 		if errReadAll != nil {
 			return apiCallResponse{}, errors.New("failed to read response")
 		}
+		if resp.StatusCode == http.StatusOK && isClaudeUsageRequest(req, auth) {
+			normalized, errNormalize := constrainClaudeSessionUsage(string(respBody))
+			if errNormalize != nil {
+				return apiCallResponse{}, errNormalize
+			}
+			if normalized != string(respBody) {
+				respBody = []byte(normalized)
+				resp.Header.Del("Content-Length")
+				resp.Header.Del("ETag")
+			}
+		}
 		return apiCallResponse{StatusCode: resp.StatusCode, Header: resp.Header, Body: string(respBody)}, nil
 	}
 	var response apiCallResponse
@@ -261,14 +272,18 @@ func (h *Handler) APICall(c *gin.Context) {
 }
 
 func applyClaudeUsageUserAgent(req *http.Request, auth *coreauth.Auth, cfg *config.Config) {
-	if auth == nil || !strings.EqualFold(auth.Provider, "claude") ||
-		req.Method != http.MethodGet || req.URL.String() != "https://api.anthropic.com/api/oauth/usage" ||
-		req.Body != nil || req.Host != req.URL.Host || req.Header.Get("User-Agent") != "" {
+	if !isClaudeUsageRequest(req, auth) || req.Header.Get("User-Agent") != "" {
 		return
 	}
 	// This endpoint accepts the usage client's claude-code identity; generic Go
 	// and inference claude-cli identities can receive persistent HTTP 429s.
 	req.Header.Set("User-Agent", "claude-code/"+helps.DefaultClaudeVersion(cfg))
+}
+
+func isClaudeUsageRequest(req *http.Request, auth *coreauth.Auth) bool {
+	return auth != nil && strings.EqualFold(auth.Provider, "claude") &&
+		req.Method == http.MethodGet && req.URL.String() == "https://api.anthropic.com/api/oauth/usage" &&
+		req.Body == nil && req.Host == req.URL.Host
 }
 
 func firstNonEmptyString(values ...*string) string {
