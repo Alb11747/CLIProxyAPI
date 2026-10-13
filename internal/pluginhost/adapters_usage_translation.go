@@ -169,6 +169,22 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 	if traceID == "" {
 		traceID = strings.TrimSpace(logging.GetRequestID(ctx))
 	}
+	accessProvider := strings.TrimSpace(record.AccessProvider)
+	if accessProvider == "" {
+		accessProvider = strings.TrimSpace(coreusage.AccessProviderFromContext(ctx))
+	}
+	isNativeKey := record.IsNativeKey
+	if !isNativeKey {
+		if nativeExplicit, ok := coreusage.IsNativeKeyFromContext(ctx); ok {
+			isNativeKey = nativeExplicit
+		} else if accessProvider != "" {
+			isNativeKey = coreusage.IsNativeAccessProvider(accessProvider)
+		}
+	}
+	apiKey := strings.TrimSpace(record.APIKey)
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(coreusage.APIKeyFromContext(ctx))
+	}
 	plugin.HandleUsage(ctx, pluginapi.UsageRecord{
 		ExecutionRequestID:  record.ExecutionRequestID,
 		Attempt:             record.Attempt,
@@ -179,7 +195,9 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 		ExecutorType:        record.ExecutorType,
 		Model:               record.Model,
 		Alias:               record.Alias,
-		APIKey:              record.APIKey,
+		APIKey:              apiKey,
+		IsNativeKey:         isNativeKey,
+		AccessProvider:      accessProvider,
 		SessionID:           sessionID,
 		ParentSessionID:     parentSessionID,
 		AuthID:              record.AuthID,
