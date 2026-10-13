@@ -148,6 +148,17 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 
 	applyCodexClientNonTemplatePriorities(result, templates)
 
+	// Modern Codex decodes canonical model_messages without the legacy prompt copy.
+	// Avoid duplicating instructions inside its 1 MiB explicit-catalog download limit.
+	if cmp, ok := compareDottedVersions(clientVersion, "0.162.0"); ok && cmp >= 0 {
+		for _, entry := range result {
+			messages, ok := entry["model_messages"].(map[string]any)
+			if ok && strings.TrimSpace(stringModelValue(messages, "instructions_template")) != "" {
+				delete(entry, "base_instructions")
+			}
+		}
+	}
+
 	sort.SliceStable(result, func(i, j int) bool {
 		return codexClientModelPriority(result[i]) < codexClientModelPriority(result[j])
 	})
@@ -568,7 +579,7 @@ func nullCodexClientRequiredOptions(entry map[string]any) {
 const codexClientFallbackInstructions = "You are Codex, a coding agent. You and the user share one workspace."
 
 // useCompactCodexClientInstructions replaces cloned template prompts with a short literal.
-// Both the legacy and canonical instruction fields must be present for catalog decoding.
+// Keep both instruction fields while building responses for legacy clients.
 func useCompactCodexClientInstructions(entry map[string]any) {
 	entry["base_instructions"] = codexClientFallbackInstructions
 	entry["model_messages"] = map[string]any{

@@ -9,6 +9,56 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
+func TestCodexClientModelsResponse_ModernCatalogPreservesCanonicalInstructions(t *testing.T) {
+	available := []map[string]any{{"id": "gpt-6.1-sol"}, {"id": "custom-catalog-model"}}
+	legacy := BuildResponseForClient(available, nil, false, "0.161.0")["models"].([]map[string]any)
+	modern := BuildResponseForClient(available, nil, false, "0.162.1")["models"].([]map[string]any)
+	if len(modern) != len(legacy) || len(modern) != len(available) {
+		t.Fatalf("catalog model count changed: legacy=%d modern=%d", len(legacy), len(modern))
+	}
+	legacyJSON, err := MarshalCompact(map[string]any{"models": legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	modernJSON, err := MarshalCompact(map[string]any{"models": modern})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(modernJSON) >= len(legacyJSON) {
+		t.Fatalf("modern catalog did not shrink: %d >= %d", len(modernJSON), len(legacyJSON))
+	}
+	for i, entry := range modern {
+		if _, exists := entry["base_instructions"]; exists {
+			t.Fatalf("model %q retains duplicate legacy instructions", entry["slug"])
+		}
+		messages, ok := entry["model_messages"].(map[string]any)
+		if !ok || stringModelValue(messages, "instructions_template") == "" {
+			t.Fatalf("model %q lost canonical instructions", entry["slug"])
+		}
+		// Restoring only the legacy copy must reproduce every original field exactly.
+		entry["base_instructions"] = legacy[i]["base_instructions"]
+	}
+	restoredJSON, err := MarshalCompact(map[string]any{"models": modern})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(restoredJSON, legacyJSON) {
+		t.Fatal("modern catalog changed fields other than the duplicate legacy instructions")
+	}
+}
+
+func TestCodexClientModelsResponse_LegacyAndUnknownClientsKeepInstructions(t *testing.T) {
+	for _, version := range []string{"0.161.0", "", "cpa", "unknown"} {
+		t.Run(version, func(t *testing.T) {
+			response := BuildResponseForClient([]map[string]any{{"id": "gpt-6.1-sol"}}, nil, false, version)
+			models := response["models"].([]map[string]any)
+			if len(models) != 1 || stringModelValue(models[0], "base_instructions") == "" {
+				t.Fatal("legacy-compatible catalog lost base instructions")
+			}
+		})
+	}
+}
+
 func TestCodexClientModelsResponse_InputModalitiesFromRegistry(t *testing.T) {
 	modelID := "mimo-v2.5-pro-codex-test"
 	textOnlyModelID := "mimo-text-only-codex-test"
