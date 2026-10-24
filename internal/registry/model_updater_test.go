@@ -1,8 +1,75 @@
 package registry
 
 import (
+	"encoding/json"
+	"reflect"
 	"testing"
 )
+
+func TestCodexDisplayNamesSurviveCatalogRefresh(t *testing.T) {
+	original := getModels()
+	t.Cleanup(func() {
+		modelsCatalogStore.mu.Lock()
+		modelsCatalogStore.data = original
+		modelsCatalogStore.mu.Unlock()
+	})
+
+	legacy := []*ModelInfo{
+		{ID: "gpt-6.1-sol", DisplayName: "GPT 6.1 Sol"},
+		{ID: "gpt-6-astra", DisplayName: "GPT 6.0 Astra"},
+		{ID: "gpt-6-sol", DisplayName: "GPT 6.0 Sol"},
+		{ID: "gpt-6-luna", DisplayName: "GPT 6.0 Luna"},
+		{ID: "gpt-5.6-sol", DisplayName: "GPT 5.6 Sol"},
+		{ID: "gpt-5.6-terra", DisplayName: "GPT 5.6 Terra"},
+		{ID: "gpt-5.6-luna", DisplayName: "GPT 5.6 Luna"},
+		{ID: "gpt-5.5", DisplayName: "GPT 5.5"},
+		{ID: "custom-sol", DisplayName: "GPT 6.1 Sol"},
+	}
+	want := []string{"GPT-6.1-Sol", "GPT-6-Astra", "GPT-6-Sol", "GPT-6-Luna", "GPT-5.6-Sol", "GPT-5.6-Terra", "GPT-5.6-Luna", "GPT-5.5", "GPT 6.1 Sol"}
+	catalog := &staticModelsJSON{CodexFree: legacy, CodexTeam: legacy, CodexPlus: legacy, CodexPro: legacy, Devin: legacy}
+	data, err := json.Marshal(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{"startup", "refresh"} {
+		t.Run(source, func(t *testing.T) {
+			if source == "startup" {
+				if err := loadModelsFromBytes(data, "test"); err != nil {
+					t.Fatal(err)
+				}
+			} else if changed, err := publishCatalogBytes(data); err != nil || len(changed) != 0 {
+				t.Fatalf("unchanged legacy refresh: providers %v, error %v", changed, err)
+			}
+			got := getModels()
+			for _, models := range [][]*ModelInfo{got.CodexFree, got.CodexTeam, got.CodexPlus, got.CodexPro} {
+				for i, model := range models {
+					expected := *legacy[i]
+					expected.DisplayName = want[i]
+					if !reflect.DeepEqual(model, &expected) {
+						t.Errorf("model %s = %+v, want %+v", model.ID, model, expected)
+					}
+				}
+			}
+			if got.Devin[0].DisplayName != legacy[0].DisplayName {
+				t.Fatal("changed non-Codex display name")
+			}
+			if got := LookupStaticModelInfo("gpt-6-astra").DisplayName; got != "GPT-6-Astra" {
+				t.Fatalf("static display name = %q", got)
+			}
+		})
+	}
+	legacy[0].DisplayName = "My configured Sol"
+	data, err = json.Marshal(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := publishCatalogBytes(data); err != nil {
+		t.Fatal(err)
+	}
+	if got := GetCodexProModels()[0].DisplayName; got != "My configured Sol" {
+		t.Fatalf("custom display name = %q", got)
+	}
+}
 
 func TestDetectChangedProviders_CodexConfigurationUpdate(t *testing.T) {
 	oldData := &staticModelsJSON{
