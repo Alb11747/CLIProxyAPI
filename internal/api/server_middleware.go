@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	codexlive "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/live"
@@ -33,6 +34,26 @@ var corsExposedResponseHeaders = []string{
 }
 
 var corsExposedResponseHeadersJoined = strings.Join(corsExposedResponseHeaders, ", ")
+
+// startupModelsWait bounds how long an API request waits for startup model registration,
+// which normally finishes within a second of the listener opening.
+const startupModelsWait = 30 * time.Second
+
+// holdUntilStartupModels runs next once startup model registration has completed, so it
+// wraps the authentication middleware of every API route but not management or health routes.
+func (s *Server) holdUntilStartupModels(next gin.HandlerFunc) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if s.startupModels != nil {
+			select {
+			case <-s.startupModels:
+			case <-c.Request.Context().Done():
+			case <-time.After(startupModelsWait):
+				log.Warnf("startup model registration still running after %s; serving %s anyway", startupModelsWait, c.Request.URL.Path)
+			}
+		}
+		next(c)
+	}
+}
 
 const (
 	exampleAPIKeyManagementPath = "/management.html"
@@ -73,7 +94,8 @@ func (s *Server) maxRequestBodyBytesMiddleware() gin.HandlerFunc {
 
 func (s *Server) homeHeartbeatMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if s == nil || s.cfg == nil || !s.cfg.Home.Enabled {
+		// Config reloads replace s.cfg while requests are in flight.
+		if cfg := s.getConfig(); cfg == nil || !cfg.Home.Enabled {
 			c.Next()
 			return
 		}
@@ -127,7 +149,7 @@ func (s *Server) exampleAPIKeySafeModeMiddleware() gin.HandlerFunc {
 }
 
 func (s *Server) serveExampleAPIKeyWarningPage(c *gin.Context) {
-	cfg := s.cfg
+	cfg := s.getConfig()
 	var keys []string
 	if cfg != nil {
 		keys = safemode.ExampleAPIKeys(cfg.APIKeys)

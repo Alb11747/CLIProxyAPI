@@ -26,15 +26,19 @@ type catalogUpdater struct {
 	cancel     context.CancelFunc
 	ctx        context.Context
 	parentDone <-chan struct{}
-	fetch      func(context.Context, string) ([]byte, error)
-	publish    func([]byte) ([]string, error)
+	// refreshed is closed when the first refresh of the current source has finished,
+	// including model re-registration for any changes it published.
+	refreshed chan struct{}
+	fetch     func(context.Context, string) ([]byte, error)
+	publish   func([]byte) ([]string, error)
 }
 
-func (u *catalogUpdater) configure(ctx context.Context, source string) {
+// configure returns a channel closed once the first refresh of source has finished.
+func (u *catalogUpdater) configure(ctx context.Context, source string) <-chan struct{} {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.cancel != nil && u.source == source && u.parentDone == ctx.Done() && u.ctx.Err() == nil {
-		return
+		return u.refreshed
 	}
 	if u.cancel != nil {
 		u.cancel()
@@ -45,12 +49,16 @@ func (u *catalogUpdater) configure(ctx context.Context, source string) {
 	u.cancel = cancel
 	u.ctx = refreshCtx
 	u.parentDone = ctx.Done()
+	refreshed := make(chan struct{})
+	u.refreshed = refreshed
 	if source == "disabled" {
-		return
+		close(refreshed)
+		return refreshed
 	}
 	generation := u.generation
 	go func() {
 		u.refresh(refreshCtx, source, generation)
+		close(refreshed)
 		if source == embeddedCatalogSource {
 			return
 		}
@@ -65,6 +73,7 @@ func (u *catalogUpdater) configure(ctx context.Context, source string) {
 			}
 		}
 	}()
+	return refreshed
 }
 
 func (u *catalogUpdater) refresh(ctx context.Context, source string, generation uint64) {
@@ -216,11 +225,13 @@ func SetLocalModelCatalogs(local bool) {
 }
 
 // StartModelCatalogUpdaters binds process-wide readers to the service lifetime.
-func StartModelCatalogUpdaters(ctx context.Context, sources CatalogSources, home bool) {
+// The returned channel is closed once every catalog has finished its first refresh,
+// successful or not, and any resulting model re-registration has run.
+func StartModelCatalogUpdaters(ctx context.Context, sources CatalogSources, home bool) <-chan struct{} {
 	catalogRuntime.Lock()
 	defer catalogRuntime.Unlock()
 	catalogRuntime.ctx = ctx
-	configureCatalogs(ctx, sources, catalogRuntime.local, home)
+	return configureCatalogs(ctx, sources, catalogRuntime.local, home)
 }
 
 // UpdateModelCatalogSources updates an already-started process policy on reload.
@@ -233,15 +244,26 @@ func UpdateModelCatalogSources(sources CatalogSources, home bool) {
 	}
 }
 
-func configureCatalogs(ctx context.Context, sources CatalogSources, local, home bool) {
+func configureCatalogs(ctx context.Context, sources CatalogSources, local, home bool) <-chan struct{} {
+	refreshed := make(chan struct{})
 	if errValidate := sources.Validate(); errValidate != nil {
 		log.WithError(errValidate).Warn("invalid catalog sources")
-		return
+		close(refreshed)
+		return refreshed
 	}
 	sources = effectiveCatalogSources(sources, local, home)
-	generalCatalogUpdater.configure(ctx, sources.Catalog)
-	codexCatalogUpdater.configure(ctx, sources.CodexCatalog)
-	devinCatalogUpdater.configure(ctx, sources.DevinCatalog)
+	updaters := []<-chan struct{}{
+		generalCatalogUpdater.configure(ctx, sources.Catalog),
+		codexCatalogUpdater.configure(ctx, sources.CodexCatalog),
+		devinCatalogUpdater.configure(ctx, sources.DevinCatalog),
+	}
+	go func() {
+		for _, updater := range updaters {
+			<-updater
+		}
+		close(refreshed)
+	}()
+	return refreshed
 }
 
 func effectiveCatalogSources(sources CatalogSources, local, home bool) CatalogSources {

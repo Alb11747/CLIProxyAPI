@@ -53,7 +53,7 @@ func (s *Service) Run(ctx context.Context) error {
 		s.homeMu.Unlock()
 	}()
 
-	s.startModelCatalogUpdaters(ctx)
+	catalogsRefreshed := s.startModelCatalogUpdaters(ctx)
 
 	usage.StartDefault(ctx)
 	homeEnabled := s.cfg != nil && s.cfg.Home.Enabled
@@ -167,6 +167,15 @@ func (s *Service) Run(ctx context.Context) error {
 		s.hooks.OnBeforeStart(s.cfg)
 	}
 
+	// The listener opens before the watcher has registered models for the stored auths and
+	// before the remote catalogs, which can add models to the embedded ones, have been read.
+	// Hold API requests until both are done instead of rejecting valid models during a restart.
+	var startupModels chan struct{}
+	if !homeEnabled {
+		startupModels = make(chan struct{})
+		s.server.HoldAPIRequestsUntil(startupModels)
+	}
+
 	s.serverErr = make(chan error, 1)
 	go func() {
 		if errStart := s.server.Start(); errStart != nil {
@@ -208,10 +217,24 @@ func (s *Service) Run(ctx context.Context) error {
 			return fmt.Errorf("cliproxy: failed to start watcher: %w", errStart)
 		}
 		log.Info("file watcher started for config and auth directory changes")
+		// Registers models for every loaded auth synchronously; the builder always provides a plugin host.
 		s.syncPluginModelRuntime(ctx)
 	}
 
+	// Replays catalog changes published before this point, so the first remote refresh is
+	// applied whether it finished before or after the registration above.
 	s.registerModelRefreshCallback()
+	if startupModels != nil {
+		go func() {
+			select {
+			case <-catalogsRefreshed:
+			case <-ctx.Done():
+			case <-time.After(startupCatalogsWait):
+				log.Warnf("remote model catalogs not refreshed after %s; serving the embedded catalog until they are", startupCatalogsWait)
+			}
+			close(startupModels)
+		}()
+	}
 	if !homeEnabled {
 		go s.runAntigravityModelRefresh(ctx)
 	}
@@ -391,14 +414,23 @@ func (s *Service) ensureAuthDir() error {
 }
 
 // startModelCatalogUpdaters applies the same catalog policy for SDK and CLI users.
-func (s *Service) startModelCatalogUpdaters(ctx context.Context) {
+// startupCatalogsWait bounds how long API requests wait at startup for the remote model
+// catalogs; the catalog hosts are normally read within a second.
+const startupCatalogsWait = 10 * time.Second
+
+// startModelCatalogUpdaters returns a channel closed once the first catalog refreshes are applied.
+func (s *Service) startModelCatalogUpdaters(ctx context.Context) <-chan struct{} {
 	s.cfgMu.RLock()
 	cfg := s.cfg
 	s.cfgMu.RUnlock()
 	proxyURL := ""
+	noCatalogs := make(chan struct{})
+	close(noCatalogs)
+	var refreshed <-chan struct{} = noCatalogs
 	if cfg != nil {
-		registry.StartModelCatalogUpdaters(ctx, cfg.Models, cfg.Home.Enabled)
+		refreshed = registry.StartModelCatalogUpdaters(ctx, cfg.Models, cfg.Home.Enabled)
 		proxyURL = cfg.ProxyURL
 	}
 	executor.StartXAIVersionUpdater(ctx, proxyURL)
+	return refreshed
 }

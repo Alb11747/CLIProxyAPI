@@ -106,6 +106,18 @@ type Server struct {
 
 	exampleAPIKeySafeModeEnabled bool
 	exampleAPIKeySafeModeActive  atomic.Bool
+
+	// startupModels, when set, is closed once startup model registration completes.
+	// API requests wait for it so a restart does not reject valid models.
+	startupModels <-chan struct{}
+}
+
+// HoldAPIRequestsUntil makes API requests wait, for at most startupModelsWait, until ready
+// is closed. Until the service has registered models for its stored auths, routing would
+// reject valid models with a non-retryable model_not_found and model lists would be empty.
+// It must be called before Start.
+func (s *Server) HoldAPIRequestsUntil(ready <-chan struct{}) {
+	s.startupModels = ready
 }
 
 // NewServer creates and initializes a new API server instance.
