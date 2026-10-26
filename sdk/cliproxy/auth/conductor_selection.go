@@ -643,6 +643,9 @@ func (m *Manager) availableAuthsForRouteModelWithPriorityMode(auths []*Auth, pro
 				resetIn = 0
 			}
 			cooldown := newModelCooldownErrorWithCause(routeModel, providerForError, resetIn, lastCandidateErr)
+			for _, candidate := range auths {
+				cooldown.transientRateLimit = cooldown.transientRateLimit || authHasCodexTransientRateLimit(candidate, m.selectionModelForAuth(candidate, routeModel))
+			}
 			cooldown.resetAt = earliest
 			return nil, cooldown
 		}

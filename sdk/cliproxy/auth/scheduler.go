@@ -630,6 +630,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 	cooldownCount := 0
 	unauthorizedCount := 0
 	earliest := time.Time{}
+	transientRateLimit := false
 
 	var latestModelTime time.Time
 	var latestModelAuthID string
@@ -649,6 +650,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 			continue
 		}
 		localTotal, localCooldownCount, localUnauthorizedCount, localEarliest := shard.availabilitySummaryLocked(predicate)
+		transientRateLimit = transientRateLimit || shard.hasCodexTransientRateLimitLocked(predicate)
 		total += localTotal
 		cooldownCount += localCooldownCount
 		unauthorizedCount += localUnauthorizedCount
@@ -687,7 +689,9 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 		if resetIn < 0 {
 			resetIn = 0
 		}
-		return newModelCooldownErrorWithCause(model, "", resetIn, lastCandidateErr)
+		cooldown := newModelCooldownErrorWithCause(model, "", resetIn, lastCandidateErr)
+		cooldown.transientRateLimit = transientRateLimit
+		return cooldown
 	}
 	if unauthorizedCount == total {
 		terminalCause := latestAuthErr
@@ -1426,7 +1430,9 @@ func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicat
 		if resetIn < 0 {
 			resetIn = 0
 		}
-		return newModelCooldownErrorWithCause(model, providerForError, resetIn, lastCandidateErr)
+		cooldown := newModelCooldownErrorWithCause(model, providerForError, resetIn, lastCandidateErr)
+		cooldown.transientRateLimit = m.hasCodexTransientRateLimitLocked(predicate)
+		return cooldown
 	}
 	if unauthorizedCount == total {
 		terminalCause := authErr
@@ -1519,6 +1525,15 @@ func (m *modelScheduler) candidateErrorsLocked(model string, predicate func(*sch
 	}
 
 	return modelErr, modelTime, modelAuthID, authErr, authTime, authAuthID
+}
+
+func (m *modelScheduler) hasCodexTransientRateLimitLocked(predicate func(*scheduledAuth) bool) bool {
+	for _, entry := range m.entries {
+		if entry != nil && (predicate == nil || predicate(entry)) && authHasCodexTransientRateLimit(entry.auth, m.modelKey) {
+			return true
+		}
+	}
+	return false
 }
 
 // availabilitySummaryLocked summarizes total candidates, cooldown count, and earliest retry time.

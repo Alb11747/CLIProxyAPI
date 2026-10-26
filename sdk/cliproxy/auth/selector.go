@@ -81,11 +81,12 @@ const (
 )
 
 type modelCooldownError struct {
-	model    string
-	resetIn  time.Duration
-	resetAt  time.Time
-	provider string
-	cause    error
+	model              string
+	resetIn            time.Duration
+	resetAt            time.Time
+	provider           string
+	cause              error
+	transientRateLimit bool
 }
 
 // NewModelCooldownError creates an error representing model-level cooldown.
@@ -543,6 +544,9 @@ func getAvailableAuthsWithPriorityMode(auths []*Auth, provider, model string, no
 				resetIn = 0
 			}
 			cooldown := newModelCooldownError(model, providerForError, resetIn)
+			for _, candidate := range auths {
+				cooldown.transientRateLimit = cooldown.transientRateLimit || authHasCodexTransientRateLimit(candidate, model)
+			}
 			cooldown.resetAt = earliest
 			return nil, cooldown
 		}

@@ -21,6 +21,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/tidwall/gjson"
 )
 
 var quotaCooldownDisabled atomic.Bool
@@ -907,6 +908,14 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 								state.NextRetryAfter = next
 							}
 						case 429:
+							if !result.CredentialScope && isCodexTransientRateLimit(auth.Provider, result.Error) {
+								if !state.Quota.NextRecoverAt.After(now) {
+									applyCooldownFields(&state.Quota, QuotaState{})
+								}
+								state.NextRetryAfter = recoverableFailureRetryAfterWithHint(now, result.RetryAfter, disableCooling)
+								state.Unavailable = !state.NextRetryAfter.IsZero()
+								break
+							}
 							var next time.Time
 							var credentialNext time.Time
 							backoffLevel := state.Quota.BackoffLevel
@@ -2277,6 +2286,40 @@ func isRequestInvalidError(err error) bool {
 	return false
 }
 
+func authHasCodexTransientRateLimit(auth *Auth, model string) bool {
+	if auth == nil {
+		return false
+	}
+	// Credential quota propagation deliberately retains each model's older error.
+	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(time.Now()) {
+		return false
+	}
+	if state := existingModelState(auth, model); state != nil {
+		return isCodexTransientRateLimit(auth.Provider, state.LastError)
+	}
+	return isCodexTransientRateLimit(auth.Provider, auth.LastError)
+}
+
+func isCodexTransientRateLimit(provider string, err *Error) bool {
+	if provider != "codex" || err == nil || err.HTTPStatus != http.StatusTooManyRequests {
+		return false
+	}
+	codes := []string{err.Code, gjson.Get(err.Message, "error.code").String(), gjson.Get(err.Message, "error.type").String(), gjson.Get(err.Message, "code").String(), gjson.Get(err.Message, "type").String()}
+	for _, code := range codes {
+		if code == "usage_limit_reached" {
+			return false
+		}
+	}
+	for _, code := range codes {
+		switch code {
+		case "turn_rate_limit_exceeded", "rate_limit_exceeded", "rate_limit_error", "websocket_connection_limit_reached":
+			return true
+		}
+	}
+	message := strings.ToLower(err.Message)
+	return strings.Contains(message, "at capacity") || strings.Contains(message, "model_at_capacity") || strings.Contains(message, "model_is_at_capacity")
+}
+
 func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Duration, now time.Time, disableCooling bool) {
 	if auth == nil {
 		return
@@ -2344,6 +2387,14 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 				auth.NextRetryAfter = now.Add(12 * time.Hour)
 			}
 		case 429:
+			if isCodexTransientRateLimit(auth.Provider, resultErr) {
+				if !auth.Quota.NextRecoverAt.After(now) {
+					applyCooldownFields(&auth.Quota, QuotaState{})
+				}
+				auth.NextRetryAfter = recoverableFailureRetryAfterWithHint(now, retryAfter, disableCooling)
+				auth.Unavailable = !auth.NextRetryAfter.IsZero()
+				break
+			}
 			auth.StatusMessage = "quota exhausted"
 			auth.Quota.Exceeded = true
 			auth.Quota.Reason = "quota"

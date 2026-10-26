@@ -338,6 +338,11 @@ func CodexRateLimitHeaders(err error) http.Header {
 	if !errors.As(err, &cooldown) || cooldown == nil {
 		return nil
 	}
+	// Persisted cooldowns from older builds may describe capacity backoff as quota.
+	// Keep their routing deadline, but never synthesize quota from that error.
+	if cooldown.transientRateLimit {
+		return nil
+	}
 	resetSeconds := cooldown.resetAt.Unix()
 	if cooldown.resetAt.Nanosecond() > 0 {
 		resetSeconds++
