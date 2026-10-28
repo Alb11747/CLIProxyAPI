@@ -66,7 +66,7 @@ func (w *Watcher) reloadConfigIfChanged() {
 	w.clientsMutex.RUnlock()
 
 	if currentHash != "" && currentHash == newHash {
-		log.Debugf("config file content unchanged (hash match), skipping reload")
+		log.Infof("config file content unchanged (hash match), skipping reload")
 		return
 	}
 	log.Infof("config file changed, reloading: %s", w.configPath)
