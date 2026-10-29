@@ -2335,6 +2335,7 @@ func TestManagerPluginSchedulerTerminalRejection(t *testing.T) {
 		resp        pluginapi.SchedulerPickResponse
 		wantCode    string
 		wantMessage string
+		wantStatus  int
 	}{
 		{
 			name: "explicit code and message",
@@ -2346,6 +2347,14 @@ func TestManagerPluginSchedulerTerminalRejection(t *testing.T) {
 			},
 			wantCode:    "quota_reserve_exhausted",
 			wantMessage: "all candidates violate quota reserve policy",
+		},
+		{
+			name: "permanent subscription rejection",
+			resp: pluginapi.SchedulerPickResponse{
+				Handled: true, Reject: true, RejectCode: "subscription_ended",
+				RejectReason: "subscription ended", RejectHTTPStatus: http.StatusForbidden,
+			},
+			wantCode: "subscription_ended", wantMessage: "subscription ended", wantStatus: http.StatusForbidden,
 		},
 		{
 			name: "default code and message",
@@ -2410,6 +2419,9 @@ func TestManagerPluginSchedulerTerminalRejection(t *testing.T) {
 			if authErr.Message != tc.wantMessage {
 				t.Fatalf("SelectAuth() error message = %q, want %q", authErr.Message, tc.wantMessage)
 			}
+			if authErr.HTTPStatus != tc.wantStatus {
+				t.Fatalf("SelectAuth() status = %d, want %d", authErr.HTTPStatus, tc.wantStatus)
+			}
 
 			gotMixed, _, _, errMixed := manager.pickNextMixed(context.Background(), []string{"gemini"}, "", cliproxyexecutor.Options{}, nil)
 			if gotMixed != nil {
@@ -2427,6 +2439,9 @@ func TestManagerPluginSchedulerTerminalRejection(t *testing.T) {
 			}
 			if mixedAuthErr.Message != tc.wantMessage {
 				t.Fatalf("pickNextMixed() error message = %q, want %q", mixedAuthErr.Message, tc.wantMessage)
+			}
+			if mixedAuthErr.HTTPStatus != tc.wantStatus {
+				t.Fatalf("pickNextMixed() status = %d, want %d", mixedAuthErr.HTTPStatus, tc.wantStatus)
 			}
 		})
 	}

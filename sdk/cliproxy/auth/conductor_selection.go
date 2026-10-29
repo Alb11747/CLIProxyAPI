@@ -601,6 +601,11 @@ func (m *Manager) availableAuthsForRouteModelAcrossPriorities(auths []*Auth, pro
 }
 
 func (m *Manager) availableAuthsForRouteModelWithPriorityMode(auths []*Auth, provider, routeModel string, now time.Time, allPriorities bool) ([]*Auth, error) {
+	var err error
+	auths, err = subscriptionEligibleAuths(auths, now)
+	if err != nil {
+		return nil, err
+	}
 	if len(auths) == 0 {
 		return nil, &Error{Code: "auth_not_found", Message: "no auth candidates"}
 	}
@@ -647,6 +652,7 @@ func (m *Manager) availableAuthsForRouteModelWithPriorityMode(auths []*Auth, pro
 				cooldown.transientRateLimit = cooldown.transientRateLimit || authHasCodexTransientRateLimit(candidate, m.selectionModelForAuth(candidate, routeModel))
 			}
 			cooldown.resetAt = earliest
+			cooldown.subscriptionEndsAt = cooldownSubscriptionEnd(auths, earliest)
 			return nil, cooldown
 		}
 		if unauthorizedCount == len(auths) && len(auths) > 0 {
@@ -1075,7 +1081,11 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		if rejectMessage == "" {
 			rejectMessage = "scheduler rejected candidate selection"
 		}
-		return nil, true, &Error{Code: rejectCode, Message: rejectMessage}
+		status := resp.RejectHTTPStatus
+		if status < 400 || status > 599 {
+			status = 0
+		}
+		return nil, true, &Error{Code: rejectCode, Message: rejectMessage, HTTPStatus: status}
 	}
 	if selected := pickSchedulerAuthByID(candidates, resp.AuthID); selected != nil {
 		return selected, true, nil
@@ -1729,11 +1739,28 @@ func (m *Manager) CloseExecutionSession(sessionID string) {
 	}
 }
 
-func (m *Manager) useSchedulerFastPath() bool {
+func (m *Manager) useSchedulerFastPath(providers ...string) bool {
 	if m == nil || m.scheduler == nil {
 		return false
 	}
-	return isBuiltInSelector(m.Selector())
+	if !isBuiltInSelector(m.Selector()) {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, candidate := range m.auths {
+		if candidate == nil || SubscriptionEnd(candidate).IsZero() {
+			continue
+		}
+		for _, provider := range providers {
+			if canonicalSchedulingProvider(provider) == canonicalSchedulingProvider(executorKeyFromAuth(candidate)) {
+				// The indexed scheduler caches ready/cooldown state. Resolve declared end
+				// transitions through the model-aware path on each request instead.
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func shouldRetrySchedulerPick(err error) bool {
@@ -2093,7 +2120,7 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 
-	if m.hasPluginScheduler() || !m.useSchedulerFastPath() {
+	if m.hasPluginScheduler() || !m.useSchedulerFastPath(provider) {
 		return m.pickNextLegacy(ctx, provider, model, opts, tried)
 	}
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
@@ -2278,7 +2305,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = "mixed"
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 
-	if m.hasPluginScheduler() || !m.useSchedulerFastPath() {
+	if m.hasPluginScheduler() || !m.useSchedulerFastPath(providers...) {
 		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 	}
 

@@ -677,6 +677,10 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		"size":           int64(0),
 	}
 	entry["success"] = auth.Success
+	entry[coreauth.SubscriptionEndMetadataKey] = nil
+	if end := coreauth.SubscriptionEnd(auth); !end.IsZero() {
+		entry[coreauth.SubscriptionEndMetadataKey] = end.UTC().Format(time.RFC3339Nano)
+	}
 	entry["failed"] = auth.Failed
 	entry["recent_requests"] = auth.RecentRequestsSnapshot(time.Now())
 	entry["quota"] = quotaObservationPayloadForProvider(auth.Provider, auth.Quota)

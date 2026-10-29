@@ -415,6 +415,7 @@ func TestSchedulerPickResponseUnmarshalJSONCompatibility(t *testing.T) {
 		wantReject   bool
 		wantCode     string
 		wantReason   string
+		wantStatus   int
 	}{
 		{
 			name:         "legacy pascal case auth id",
@@ -450,19 +451,21 @@ func TestSchedulerPickResponseUnmarshalJSONCompatibility(t *testing.T) {
 		},
 		{
 			name:        "snake case terminal rejection",
-			payload:     `{"handled":true,"reject":true,"reject_code":"quota_exceeded","reject_reason":"quota exhausted"}`,
+			payload:     `{"handled":true,"reject":true,"reject_code":"quota_exceeded","reject_reason":"quota exhausted","reject_http_status":429}`,
 			wantHandled: true,
 			wantReject:  true,
 			wantCode:    "quota_exceeded",
 			wantReason:  "quota exhausted",
+			wantStatus:  429,
 		},
 		{
 			name:        "pascal case terminal rejection",
-			payload:     `{"Handled":true,"Reject":true,"RejectCode":"policy_violation","RejectReason":"blocked by policy"}`,
+			payload:     `{"Handled":true,"Reject":true,"RejectCode":"policy_violation","RejectReason":"blocked by policy","RejectHTTPStatus":403}`,
 			wantHandled: true,
 			wantReject:  true,
 			wantCode:    "policy_violation",
 			wantReason:  "blocked by policy",
+			wantStatus:  403,
 		},
 	}
 
@@ -489,6 +492,9 @@ func TestSchedulerPickResponseUnmarshalJSONCompatibility(t *testing.T) {
 			}
 			if resp.RejectReason != tc.wantReason {
 				t.Fatalf("RejectReason = %q, want %q", resp.RejectReason, tc.wantReason)
+			}
+			if resp.RejectHTTPStatus != tc.wantStatus {
+				t.Fatalf("RejectHTTPStatus = %d, want %d", resp.RejectHTTPStatus, tc.wantStatus)
 			}
 		})
 	}

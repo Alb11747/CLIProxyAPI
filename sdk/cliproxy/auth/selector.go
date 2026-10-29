@@ -87,6 +87,7 @@ type modelCooldownError struct {
 	provider           string
 	cause              error
 	transientRateLimit bool
+	subscriptionEndsAt time.Time
 }
 
 // NewModelCooldownError creates an error representing model-level cooldown.
@@ -144,6 +145,9 @@ func (e *modelCooldownError) Error() string {
 	// CLI clients display only message, so include the earliest reset there as
 	// well as in structured fields. Keep the timestamp fixed when rendered again.
 	message += fmt.Sprintf("; earliest reset at %s (in %s)", e.resetAt.Local().Format("2006-01-02 15:04:05 MST"), displayDuration)
+	if !e.subscriptionEndsAt.IsZero() {
+		message += fmt.Sprintf("; subscription ends at %s (quota does not renew)", e.subscriptionEndsAt.UTC().Format(time.RFC3339))
+	}
 	errorBody := map[string]any{
 		"code":          "model_cooldown",
 		"message":       message,
@@ -528,6 +532,11 @@ func getAvailableAuthsAcrossPriorities(auths []*Auth, provider, model string, no
 }
 
 func getAvailableAuthsWithPriorityMode(auths []*Auth, provider, model string, now time.Time, allPriorities bool) ([]*Auth, error) {
+	var err error
+	auths, err = subscriptionEligibleAuths(auths, now)
+	if err != nil {
+		return nil, err
+	}
 	if len(auths) == 0 {
 		return nil, &Error{Code: "auth_not_found", Message: "no auth candidates"}
 	}
@@ -548,6 +557,7 @@ func getAvailableAuthsWithPriorityMode(auths []*Auth, provider, model string, no
 				cooldown.transientRateLimit = cooldown.transientRateLimit || authHasCodexTransientRateLimit(candidate, model)
 			}
 			cooldown.resetAt = earliest
+			cooldown.subscriptionEndsAt = cooldownSubscriptionEnd(auths, earliest)
 			return nil, cooldown
 		}
 		return nil, newAuthUnavailableError(earliest, now)
@@ -833,6 +843,20 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 }
 
 func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, blockReason, time.Time) {
+	end := SubscriptionEnd(auth)
+	if !end.IsZero() && !end.After(now) {
+		return true, blockReasonDisabled, time.Time{}
+	}
+	blocked, reason, next := isAuthBlockedForModelWithoutSubscription(auth, model, now)
+	// A subscription ending is a recheck deadline, not evidence that its quota recovers.
+	// Preserve upstream state so removing the declaration restores the original cooldown.
+	if blocked && reason == blockReasonCooldown && !end.IsZero() && next.After(end) {
+		next = end
+	}
+	return blocked, reason, next
+}
+
+func isAuthBlockedForModelWithoutSubscription(auth *Auth, model string, now time.Time) (bool, blockReason, time.Time) {
 	if auth == nil {
 		return true, blockReasonOther, time.Time{}
 	}
