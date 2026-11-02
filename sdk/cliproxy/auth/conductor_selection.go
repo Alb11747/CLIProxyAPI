@@ -1048,7 +1048,7 @@ func clearSchedulerSelectionID(meta map[string]any) {
 }
 
 func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginScheduler, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth) (*Auth, bool, error) {
-	if scheduler == nil || len(candidates) == 0 {
+	if scheduler == nil {
 		clearSchedulerSelectionID(opts.Metadata)
 		return nil, false, nil
 	}
@@ -1114,6 +1114,11 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 			status = 0
 		}
 		return nil, true, wrapRequestStopError(&Error{Code: rejectCode, Message: rejectMessage, HTTPStatus: status})
+	}
+	// An empty pool still lets the plugin explain the assigned account's limit.
+	// It cannot select or delegate around the host's availability restrictions.
+	if len(candidates) == 0 {
+		return nil, false, nil
 	}
 	if selected := pickSchedulerAuthByID(candidates, resp.AuthID); selected != nil {
 		keepSelectionID = true
@@ -2050,16 +2055,13 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		}
 		candidates = append(candidates, candidate)
 	}
-	if len(candidates) == 0 {
-		m.mu.RUnlock()
-		return nil, nil, &Error{Code: "auth_not_found", Message: "no auth available"}
-	}
 	now := time.Now()
-	available, selectorAuths, errAvailable := m.availableAuthsForSelector(selector, candidates, provider, model, now, schedulerAcross)
-	if errAvailable != nil {
-		m.mu.RUnlock()
-		m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, tried, errAvailable)
-		return nil, nil, errAvailable
+	var available, selectorAuths []*Auth
+	var errAvailable error
+	if len(candidates) == 0 {
+		errAvailable = &Error{Code: "auth_not_found", Message: "no auth available"}
+	} else {
+		available, selectorAuths, errAvailable = m.availableAuthsForSelector(selector, candidates, provider, model, now, schedulerAcross)
 	}
 	transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(selector, affinityCandidates, model, now)
 	m.mu.RUnlock()
@@ -2068,6 +2070,10 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	if errPick != nil {
 		m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, tried, errPick)
 		return nil, nil, errPick
+	}
+	if errAvailable != nil {
+		m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, tried, errAvailable)
+		return nil, nil, errAvailable
 	}
 	if !handled {
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
@@ -2399,16 +2405,13 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		}
 		candidates = append(candidates, candidate)
 	}
-	if len(candidates) == 0 {
-		m.mu.RUnlock()
-		return nil, nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
-	}
 	now := time.Now()
-	available, selectorAuths, errAvailable := m.availableAuthsForSelector(selector, candidates, "mixed", model, now, schedulerAcross)
-	if errAvailable != nil {
-		m.mu.RUnlock()
-		m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errAvailable)
-		return nil, nil, "", errAvailable
+	var available, selectorAuths []*Auth
+	var errAvailable error
+	if len(candidates) == 0 {
+		errAvailable = &Error{Code: "auth_not_found", Message: "no auth available"}
+	} else {
+		available, selectorAuths, errAvailable = m.availableAuthsForSelector(selector, candidates, "mixed", model, now, schedulerAcross)
 	}
 	transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(selector, affinityCandidates, model, now)
 	m.mu.RUnlock()
@@ -2417,6 +2420,10 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	if errPick != nil {
 		m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errPick)
 		return nil, nil, "", errPick
+	}
+	if errAvailable != nil {
+		m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errAvailable)
+		return nil, nil, "", errAvailable
 	}
 	if !handled {
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)

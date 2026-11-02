@@ -1175,6 +1175,7 @@ func TestSchedulerPickAndUsageRecordShareSelectionIDEndToEnd(t *testing.T) {
 	})
 
 	pickSelectionIDs := make(chan string, 32)
+	emptySelectionIDs := make(chan string, 32)
 	usageRecords := make(chan pluginapi.UsageRecord, 32)
 
 	host := newHostWithRecords(capabilityRecord{
@@ -1183,6 +1184,10 @@ func TestSchedulerPickAndUsageRecordShareSelectionIDEndToEnd(t *testing.T) {
 		plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{
 			Scheduler: schedulerFunc(func(ctx context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, error) {
 				selID, _ := req.Options.Metadata[pluginapi.SelectionIDMetadataKey].(string)
+				if len(req.Candidates) == 0 {
+					emptySelectionIDs <- selID
+					return pluginapi.SchedulerPickResponse{}, nil
+				}
 				pickSelectionIDs <- selID
 				return pluginapi.SchedulerPickResponse{
 					Handled: true,
@@ -1262,6 +1267,9 @@ func TestSchedulerPickAndUsageRecordShareSelectionIDEndToEnd(t *testing.T) {
 	}
 	if rec2.SelectionID != pick2 || rec2.Failed {
 		t.Fatalf("second UsageRecord = (SelectionID=%q, Failed=%v), want (%q, false)", rec2.SelectionID, rec2.Failed, pick2)
+	}
+	if emptyID := <-emptySelectionIDs; emptyID == "" || emptyID == rec1.SelectionID || emptyID == rec2.SelectionID {
+		t.Fatalf("empty-pool notification ID = %q; must not be attributed to executed usage", emptyID)
 	}
 	if rec1.RequestID == rec2.RequestID {
 		t.Fatalf("UsageRecord RequestIDs should remain distinct: %q", rec1.RequestID)
