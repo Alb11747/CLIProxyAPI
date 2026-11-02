@@ -57,6 +57,9 @@ func TestParseClaudeUsageCacheCreationTTL(t *testing.T) {
 						t.Fatalf("TTL counts = %v/%v, want %v/%v", detail.CacheCreation5mTokens, detail.CacheCreation1hTokens, tt.fiveMinutes, tt.oneHour)
 					}
 					detail.CacheCreation5mTokens, detail.CacheCreation1hTokens = nil, nil
+					// Upstream now also exposes normalized structured cache metadata.
+					// This assertion compares aggregate token accounting only.
+					detail.CacheDetails = nil
 					if !reflect.DeepEqual(detail, wantBase) || detail.TotalTokens != 52 {
 						t.Fatalf("TTL reporting changed total/accounting: %+v, want %+v", detail, wantBase)
 					}
