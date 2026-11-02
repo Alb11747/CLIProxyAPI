@@ -43,6 +43,7 @@ go build -o test-output ./cmd/server && rm test-output # Verify compile (REQUIRE
 
 ## Code Conventions
 - Keep changes small and simple (KISS)
+- Usage-limit and model-capacity outages must return responses that T3 Code can retry automatically. Do not map temporary quota or capacity failures to terminal client errors. Verify compatibility through the provider SDK and T3 retry policy. Usage-limit responses must retain the actual reset datetime and timezone for the blocking five-hour or weekly window; if both block, use the later reset. The reported reset must belong to the thread's pinned account, or its steered account when unpinned; only unconstrained routing may use another eligible account's earlier reset.
 - Comments in English only
 - If editing code that already contains non-English comments, translate them to English (don’t add new non-English comments)
 - For user-visible strings, keep the existing language used in that file/area
