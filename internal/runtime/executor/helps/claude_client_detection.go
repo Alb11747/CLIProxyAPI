@@ -38,6 +38,7 @@ var claudeCodeSubclientByEntrypoint = map[string]string{
 	"bench":                     "claude-code-bench",
 	"sdk-cli":                   "claude-code-cli-sdk",
 	"sdk-ts":                    "claude-code-sdk-ts",
+	"t3-code":                   "claude-code-t3",
 	"sdk-py":                    "claude-code-sdk-py",
 	"claude-vscode":             "claude-code-vscode",
 	"claude-code-github-action": "claude-code-gh-action",
@@ -64,9 +65,11 @@ var claudeCodeSubclientByEntrypoint = map[string]string{
 // pass-through. Other first-party-looking entrypoints are cloaked until their
 // CPA-reachable request shape has been captured and reviewed.
 var nativeClaudeEntrypoints = map[string]bool{
-	"cli":           true,
-	"sdk-cli":       true,
-	"sdk-ts":        true,
+	"cli":     true,
+	"sdk-cli": true,
+	"sdk-ts":  true,
+	// CLI 2.1.316 / Agent SDK 0.3.276 captured locally with T3's accurate entrypoint.
+	"t3-code":       true,
 	"claude-vscode": true,
 }
 
@@ -157,11 +160,14 @@ func DetectClaudeCodeRequest(headers http.Header, payload []byte, countTokens bo
 	detection.MetadataUserID = metadataUserID.Exists() && metadataUserID.Type == gjson.String && isValidUserID(metadataUserID.String())
 	detection.NativeClient = nativeClaudeEntrypoints[entrypoint]
 	standardSignals := detection.XAppCLI && detection.UserAgent && detection.BetasPresent && (countTokens || detection.MetadataUserID)
-	detection.HelperProfile = detection.NativeClient && matchesMeasuredClaudeCodeHelperProfile(headers, payload, countTokens, detection, cfg)
+	// The t3-code capture covers standard Messages and count_tokens only;
+	// keep the separately measured markerless helper exceptions restricted.
+	measuredHelperEntrypoint := entrypoint != "t3-code"
+	detection.HelperProfile = measuredHelperEntrypoint && detection.NativeClient && matchesMeasuredClaudeCodeHelperProfile(headers, payload, countTokens, detection, cfg)
 	detection.StrongSignals = standardSignals || detection.HelperProfile
 	detection.Confirmed = detection.StrongSignals && detection.NativeClient
 	detection.ConfirmedShape = detection.StrongSignals ||
-		(!countTokens && detection.XAppCLI && detection.UserAgent && detection.MetadataUserID &&
+		(measuredHelperEntrypoint && !countTokens && detection.XAppCLI && detection.UserAgent && detection.MetadataUserID &&
 			claudeCodeSubclientByEntrypoint[entrypoint] != "" &&
 			measuredClaudeCodeHaiku55HelperSessionMatches(headers, payload) &&
 			measuredClaudeCodeBillingAndIdentityMatch(payload, entrypoint))

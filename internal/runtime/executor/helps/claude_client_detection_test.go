@@ -145,6 +145,7 @@ func TestDetectClaudeCodeRequestClassifiesEntrypoints(t *testing.T) {
 		{name: "vscode-agent-sdk", userAgent: "claude-cli/2.1.280 (external, claude-vscode, agent-sdk/0.3.220)", entrypoint: "claude-vscode", subclient: "claude-code-vscode", agentSDKVersion: "0.3.220", native: true},
 		{name: "sdk-cli", userAgent: "claude-cli/2.1.280 (external, sdk-cli)", entrypoint: "sdk-cli", subclient: "claude-code-cli-sdk", native: true},
 		{name: "sdk-ts", userAgent: "claude-cli/2.1.280 (external, sdk-ts, agent-sdk/0.3.220)", entrypoint: "sdk-ts", subclient: "claude-code-sdk-ts", agentSDKVersion: "0.3.220", native: true},
+		{name: "t3-code", userAgent: "claude-cli/2.1.316 (external, t3-code, agent-sdk/0.3.276)", entrypoint: "t3-code", subclient: "claude-code-t3", agentSDKVersion: "0.3.276", native: true},
 		{name: "sdk-py", userAgent: "claude-cli/2.1.280 (external, sdk-py, agent-sdk/0.1.0)", entrypoint: "sdk-py", subclient: "claude-code-sdk-py", agentSDKVersion: "0.1.0"},
 		{name: "desktop", userAgent: "claude-cli/2.1.280 (external, claude-desktop)", entrypoint: "claude-desktop", subclient: "claude-desktop"},
 		{name: "desktop-third-party-inference", userAgent: "claude-cli/2.1.280 (external, claude-desktop-3p)", entrypoint: "claude-desktop-3p", subclient: "claude-desktop-3p"},
@@ -166,6 +167,60 @@ func TestDetectClaudeCodeRequestClassifiesEntrypoints(t *testing.T) {
 				t.Fatalf("detection identity = %#v, want entrypoint %q subclient %q agent SDK %q", detection, test.entrypoint, test.subclient, test.agentSDKVersion)
 			}
 		})
+	}
+}
+
+func TestDetectClaudeCodeT3CodeRequiresMeasuredNativeSignals(t *testing.T) {
+	// Captured from CLI 2.1.316 / Agent SDK 0.3.276 with the accurate
+	// CLAUDE_CODE_ENTRYPOINT=t3-code against a credential-free local mock.
+	headers := http.Header{
+		"User-Agent":        {"claude-cli/2.1.316 (external, t3-code, agent-sdk/0.3.276)"},
+		"X-App":             {"cli"},
+		"Anthropic-Version": {"2023-06-01"},
+		"Anthropic-Beta":    {"claude-code-20250219,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18"},
+	}
+	payload := claudeCodeDetectionPayload(validClaudeCodeMetadataUserID)
+	for _, countTokens := range []bool{false, true} {
+		body := payload
+		if countTokens {
+			body = []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"ACK"}]}`)
+		}
+		detection := DetectClaudeCodeRequest(headers, body, countTokens)
+		if !detection.Confirmed || detection.Subclient != "claude-code-t3" {
+			t.Fatalf("countTokens=%t: detection = %#v, want native T3 confirmed", countTokens, detection)
+		}
+	}
+	for _, test := range []struct {
+		name   string
+		header string
+		value  string
+		body   []byte
+	}{
+		{name: "missing x-app", header: "X-App"},
+		{name: "missing beta", header: "Anthropic-Beta"},
+		{name: "missing metadata", body: []byte(`{"messages":[]}`)},
+		{name: "malformed user agent", header: "User-Agent", value: "claude-cli/2.1.316 (external, t3-code, agent-sdk/not-a-version)"},
+		{name: "unknown label", header: "User-Agent", value: "claude-cli/2.1.316 (external, t3-code-copy, agent-sdk/0.3.276)"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			incoming := headers.Clone()
+			if test.header != "" {
+				incoming.Del(test.header)
+				if test.value != "" {
+					incoming.Set(test.header, test.value)
+				}
+			}
+			body := payload
+			if test.body != nil {
+				body = test.body
+			}
+			if detection := DetectClaudeCodeRequest(incoming, body, false); detection.Confirmed {
+				t.Fatalf("detection = %#v, want unconfirmed", detection)
+			}
+		})
+	}
+	if detection := DetectClaudeCodeRequest(http.Header{"User-Agent": headers.Values("User-Agent")}, payload, false); detection.Confirmed {
+		t.Fatalf("user-agent-only detection = %#v, want unconfirmed", detection)
 	}
 }
 
@@ -618,6 +673,14 @@ func TestDetectClaudeCodeRequestRecognizesAgentSDKHaiku55Helpers(t *testing.T) {
 			}
 			if detection.Entrypoint != "sdk-ts" || detection.Subclient != "claude-code-sdk-ts" || detection.AgentSDKVersion != "0.3.276" {
 				t.Fatalf("detection identity = %#v, want sdk-ts / claude-code-sdk-ts / 0.3.276", detection)
+			}
+
+			// Standard t3-code requests were captured; its markerless helpers were not.
+			headers.Set("User-Agent", "claude-cli/2.1.304 (external, t3-code, agent-sdk/0.3.276)")
+			unmeasured := []byte(strings.ReplaceAll(string(tc.payload), "cc_entrypoint=sdk-ts", "cc_entrypoint=t3-code"))
+			detection = DetectClaudeCodeRequest(headers, unmeasured, false)
+			if detection.HelperProfile || detection.Confirmed || detection.ConfirmedShape {
+				t.Fatalf("detection = %#v, want unmeasured t3-code helper rejected", detection)
 			}
 		})
 	}
