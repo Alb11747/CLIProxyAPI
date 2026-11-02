@@ -124,7 +124,13 @@ func shadowCopyPluginToDir(file pluginFile, dir string) (string, error) {
 }
 
 func shadowPluginDir() (string, error) {
-	dir := filepath.Join(os.TempDir(), "cliproxy-pluginhost", shadowPluginProcessDirName(os.Getpid()))
+	// Hardened hosts may mount the system temp directory noexec. Keep plugin
+	// staging configurable without redirecting unrelated temporary files.
+	base := strings.TrimSpace(os.Getenv("CLIPROXY_PLUGIN_SHADOW_DIR"))
+	if base == "" {
+		base = filepath.Join(os.TempDir(), "cliproxy-pluginhost")
+	}
+	dir := filepath.Join(base, shadowPluginProcessDirName(os.Getpid()))
 	if errMkdir := os.MkdirAll(dir, 0o700); errMkdir != nil {
 		return "", errMkdir
 	}

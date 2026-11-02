@@ -26,6 +26,7 @@ func testPluginLibraryExtension() string {
 }
 
 func TestShadowPluginDirIsProcessScoped(t *testing.T) {
+	t.Setenv("CLIPROXY_PLUGIN_SHADOW_DIR", "")
 	dir, errDir := shadowPluginDir()
 	if errDir != nil {
 		t.Fatalf("shadowPluginDir() error = %v", errDir)
@@ -33,6 +34,25 @@ func TestShadowPluginDirIsProcessScoped(t *testing.T) {
 	want := filepath.Join(os.TempDir(), "cliproxy-pluginhost", fmt.Sprintf("pid-%d", os.Getpid()))
 	if dir != want {
 		t.Fatalf("shadowPluginDir() = %q, want %q", dir, want)
+	}
+}
+
+func TestShadowPluginDirOverridePreservesSystemTemp(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "executable-plugin-staging")
+	t.Setenv("CLIPROXY_PLUGIN_SHADOW_DIR", base)
+	temp := os.TempDir()
+	dir, err := shadowPluginDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(base, fmt.Sprintf("pid-%d", os.Getpid())); dir != want {
+		t.Fatalf("plugin staging = %q, want %q", dir, want)
+	}
+	if os.TempDir() != temp {
+		t.Fatal("plugin staging changed the system temp directory")
+	}
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		t.Fatalf("staging directory was not created: %v", err)
 	}
 }
 
