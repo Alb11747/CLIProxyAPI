@@ -1449,8 +1449,12 @@ func TestServiceHeartbeatFailoverDoesNotDrainBlockingScope(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	select {
+	case <-started:
+		t.Fatal("heartbeat failover started draining the blocking scope before replacement subscription")
 	case <-secondSubscribe:
-	case <-time.After(time.Second):
+	// Reconnect deliberately waits up to the initial backoff after heartbeat expiry.
+	// Preserve the existing one-second processing allowance after that wait.
+	case <-time.After(homeSubscriberRetryInitial + time.Second):
 		t.Fatal("new subscription did not start while the old scope remained active")
 	}
 	service.homeMu.Lock()
@@ -1464,6 +1468,8 @@ func TestServiceHeartbeatFailoverDoesNotDrainBlockingScope(t *testing.T) {
 		t.Fatal("heartbeat failover replaced the registry containing the active scope")
 	}
 	select {
+	case <-started:
+		t.Fatal("heartbeat failover started draining the blocking scope after replacement subscription")
 	case <-serviceCtx.Done():
 		t.Fatal("heartbeat failover canceled the service run")
 	case <-time.After(50 * time.Millisecond):
