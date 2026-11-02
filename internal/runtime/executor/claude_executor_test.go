@@ -1316,7 +1316,7 @@ func TestClaudeExecutor_ConfirmedSDKTSAgentSDKRequestPassesThroughWithRealProfil
 		"X-Stainless-Arch":                          {"arm64"},
 	}
 	deviceIDs := []string{"0000000000000000000000000000000000000000000000000000000000000000"}
-	executor := NewClaudeExecutor(&config.Config{})
+	executor := NewClaudeExecutor(&config.Config{RejectClaudeCloaking: true})
 	auth := &cliproxyauth.Auth{
 		ID: "auth-sdk-ts-oauth",
 		Attributes: map[string]string{

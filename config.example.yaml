@@ -478,6 +478,10 @@ upstream:
     # API-key overrides use api-keys.claude[].keys[].cloak.mode.
     disable-claude-cloak-mode: false
 
+    # Reject requests that would use Claude Code cloaking instead of rewriting them.
+    # Confirmed native clients and requests configured to pass through remain allowed.
+    reject-claude-cloaking: false
+
     # When true, return original model IDs in Anthropic model list responses instead of cloaked IDs.
     disable-cloaking-model-list: false
 

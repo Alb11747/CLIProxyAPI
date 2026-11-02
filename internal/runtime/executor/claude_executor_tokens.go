@@ -193,6 +193,9 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 	// so its tokens stay counted, and obfuscate sensitive words exactly like the
 	// Messages path. Kimi opt-in uses the same contract.
 	policy, settings := resolveClaudeWirePolicy(e.cfg, auth, apiKey, confirmedClaudeCode)
+	if errPolicy := policy.rejectCloaking(e.cfg); errPolicy != nil {
+		return cliproxyexecutor.Response{}, errPolicy
+	}
 	cloaked := policy.Cloak
 	body = applyPromptCacheModeHeader(incomingHeaders, body)
 	explicitCacheMode := isExplicitPromptCacheMode(originalPayload, req.Payload, body)

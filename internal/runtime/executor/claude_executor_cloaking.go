@@ -1594,6 +1594,13 @@ type claudeCloakSettings struct {
 	cacheUserID    bool
 }
 
+func (policy claudeWirePolicy) rejectCloaking(cfg *config.Config) error {
+	if cfg != nil && cfg.RejectClaudeCloaking && policy.Cloak {
+		return cliproxyauth.NewRequestScopedError("Claude request rejected because it would require cloaking; use a recognized native Claude Code client or explicitly configure uncloaked requests", http.StatusBadRequest)
+	}
+	return nil
+}
+
 func isClaudeCodeIdentitySystemText(text string) bool {
 	trimmed := strings.TrimSpace(text)
 	return trimmed == claudeCodeCLIIdentity ||
@@ -1772,6 +1779,9 @@ func applyCloakingInternal(
 	explicitCacheMode ...bool,
 ) ([]byte, bool, error) {
 	policy, settings := resolveClaudeWirePolicy(cfg, auth, apiKey, confirmedClaudeCode)
+	if errPolicy := policy.rejectCloaking(cfg); errPolicy != nil {
+		return nil, false, errPolicy
+	}
 	if !policy.Cloak {
 		if policy.Uncloak {
 			payload = uncloakClaudeCodePayload(payload, confirmedClaudeCode)
