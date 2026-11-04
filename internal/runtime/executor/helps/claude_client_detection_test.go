@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const validClaudeCodeMetadataUserID = `{"device_id":"0000000000000000000000000000000000000000000000000000000000000000","account_uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","session_id":"11111111-2222-4333-8444-555555555555"}`
@@ -755,6 +757,29 @@ func TestDetectClaudeCodeRequestRecognizesT3Compaction317(t *testing.T) {
 	headers.Set("X-Stainless-Runtime-Version", "v26.12.1")
 	if got := DetectClaudeCodeRequest(headers, []byte(payload), false); !got.Confirmed || !got.HelperProfile || got.BetasPresent {
 		t.Fatalf("detection = %#v, want native Haiku compaction confirmed", got)
+	}
+	instruction := gjson.Get(payload, "messages.2.content").Raw
+	for _, shape := range []struct {
+		name, content string
+		want          bool
+	}{
+		{"text block", `[{"type":"text","text":` + instruction + `}]`, true},
+		{"cached text block", `[{"type":"text","text":` + instruction + `,"cache_control":{"type":"ephemeral"}}]`, true},
+		{"non-text block", `[{"type":"tool_result","text":` + instruction + `}]`, false},
+		{"multiple blocks", `[{"type":"text","text":` + instruction + `},{"type":"text","text":"extra"}]`, false},
+		{"unknown block field", `[{"type":"text","text":` + instruction + `,"extra":true}]`, false},
+		{"ordinary text block", `[{"type":"text","text":"Please write some code."}]`, false},
+	} {
+		t.Run(shape.name, func(t *testing.T) {
+			body, err := sjson.SetRaw(payload, "messages.2.content", shape.content)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := DetectClaudeCodeRequest(headers, []byte(body), false)
+			if got.Confirmed != shape.want || got.HelperProfile != shape.want || got.ConfirmedShape != shape.want || got.BetasPresent {
+				t.Fatalf("detection = %#v, want confirmed=%t", got, shape.want)
+			}
+		})
 	}
 	headers.Set("Anthropic-Beta", "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,effort-2025-11-24")
 	payload = strings.Replace(payload, `"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},`, "", 1)

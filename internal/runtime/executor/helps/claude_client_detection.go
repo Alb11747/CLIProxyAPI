@@ -403,6 +403,18 @@ func measuredClaudeCodeT3CompactionBody317(payload []byte, withContextManagement
 	}
 	last := messages.Array()[len(messages.Array())-1]
 	content := last.Get("content")
+	if content.IsArray() {
+		block := content.Get("0")
+		blockKeys := []string{"type", "text"}
+		if block.Get("cache_control").Exists() {
+			blockKeys = append(blockKeys, "cache_control")
+		}
+		if len(content.Array()) != 1 || block.Get("type").String() != "text" ||
+			!claudeJSONObjectHasKeys([]byte(block.Raw), blockKeys) {
+			return false
+		}
+		content = block.Get("text")
+	}
 	return last.Get("role").String() == "user" && content.Type == gjson.String &&
 		strings.HasPrefix(content.String(), "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n") &&
 		strings.Contains(content.String(), "Your task is to create a detailed summary") &&
