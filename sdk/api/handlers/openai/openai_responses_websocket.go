@@ -50,6 +50,11 @@ const (
 
 var responsesWebsocketCompressionEnabled atomic.Bool
 
+// DrainWebsockets closes idle sockets and lets current responses finish up to the deadline.
+func (h *OpenAIResponsesAPIHandler) DrainWebsockets(ctx context.Context) error {
+	return h.websockets.Drain(ctx)
+}
+
 func init() {
 	responsesWebsocketCompressionEnabled.Store(true)
 }
@@ -359,6 +364,12 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	// Apply the policy before routing so plugin callbacks inherit it as well.
 	socketCtx, cancelSocket := context.WithCancelCause(logging.WithDeferredAPIRequestCaptureDisabled(c.Request.Context()))
 	defer cancelSocket(nil)
+	drain, registered := h.websockets.Register(conn, cancelSocket)
+	if !registered {
+		_ = conn.Close()
+		return
+	}
+	defer h.websockets.Unregister(conn)
 	c.Request = c.Request.WithContext(socketCtx)
 	upgradeRequest := c.Request.Clone(socketCtx)
 	// The reader owns the client socket so an in-flight interrupt is not stuck
@@ -377,7 +388,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	var inputEpoch atomic.Uint64
 	input, inputDone := readResponsesWebsocketInput(socketCtx, cancelSocket, conn, func(payload []byte) error {
 		return h.forwardResponsesWebsocketInterrupt(socketCtx, passthroughSessionID, payload)
-	}, localInterrupt, writer, wsTimelineLog, &inputEpoch)
+	}, localInterrupt, writer, wsTimelineLog, &inputEpoch, drain)
 	var duplexInput <-chan cliproxyexecutor.WebsocketInput
 	if codexResponseSteering {
 		duplexInput = input
@@ -424,6 +435,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 
 	var wsTerminateErr error
 	defer func() {
+		select {
+		case <-drain:
+			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseServiceRestart, "server draining"), time.Time{})
+		default:
+		}
 		releaseResponsesWebsocketToolCaches(downstreamSessionKey)
 		if wsTerminateErr != nil {
 			appendWebsocketTimelineDisconnect(wsTimelineLog, wsTerminateErr, time.Now())
@@ -507,11 +523,18 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	}
 
 	for {
+		select {
+		case <-drain:
+			return
+		default:
+		}
 		var msgType int
 		var payload []byte
 		var msgEpoch uint64
 		var errReadMessage error
 		select {
+		case <-drain:
+			return
 		case message, ok := <-input:
 			if !ok {
 				errReadMessage = context.Cause(socketCtx)
@@ -926,6 +949,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			wsTimelineLog,
 			passthroughSessionID,
 			responsesWebsocketForwardOptions{
+				drain:                    drain,
 				preserveCompletionOutput: preserveNativeOutput.Load,
 				duplexStream:             codexDuplexStream.Load,
 				toolCacheTurn:            toolCacheTurn,

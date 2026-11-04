@@ -278,6 +278,7 @@ func (b *Builder) Build() (*Service, error) {
 	}
 
 	service := &Service{
+		drainRequested:      make(chan struct{}, 1),
 		cfg:                 b.cfg.CloneForRuntime(),
 		configPath:          b.configPath,
 		tokenProvider:       tokenProvider,
@@ -299,6 +300,7 @@ func (b *Builder) Build() (*Service, error) {
 		service.serverOptions = append(service.serverOptions, api.WithPostAuthHook(b.postAuthHook))
 	}
 	service.serverOptions = append(service.serverOptions,
+		api.WithStandbyPromotion(service.promoteStandby),
 		api.WithPostAuthPersistHook(service.runtimeAuthSyncHook()),
 		api.WithPluginHost(pluginHost),
 		api.WithConfigReloadHook(func(_ context.Context, _ *config.Config) {

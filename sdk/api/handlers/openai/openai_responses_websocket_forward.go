@@ -24,6 +24,7 @@ import (
 )
 
 type responsesWebsocketForwardOptions struct {
+	drain                    <-chan struct{}
 	preserveCompletionOutput func() bool
 	duplexStream             func() bool
 	toolCacheTurn            *responsesWebsocketToolCacheTurn
@@ -105,6 +106,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 		}()
 	}
 	localFrames := opts.localInterrupt.framesChan()
+	drain := opts.drain
 
 	// handleErr ends the turn on a terminal stream error (non-nil errMsg).
 	handleErr := func(errMsg *interfaces.ErrorMessage) ([]byte, string, []string, *interfaces.ErrorMessage, error) {
@@ -138,6 +140,12 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 
 	for {
 		select {
+		case <-drain:
+			if turnEnded {
+				cancel(nil)
+				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
+			}
+			drain = nil
 		case interruptPayload := <-localFrames:
 			if turnEnded {
 				// The frame was claimed before the terminal payload landed, so
@@ -338,6 +346,14 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					)
 					cancel(errWrite)
 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
+				}
+				if turnEnded {
+					select {
+					case <-opts.drain:
+						cancel(nil)
+						return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
+					default:
+					}
 				}
 			}
 		}

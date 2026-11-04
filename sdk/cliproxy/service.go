@@ -109,6 +109,12 @@ type Service struct {
 	// shutdownOnce ensures shutdown is called only once.
 	shutdownOnce sync.Once
 
+	stopBackgroundOnce sync.Once
+	drainRequested     chan struct{}
+	refreshMu          sync.Mutex
+	// A pending refresh start is consumed once by startup or promotion, or cleared on drain.
+	refreshContext context.Context
+
 	// wsGateway manages websocket Gemini providers.
 	wsGateway *wsrelay.Manager
 

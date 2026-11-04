@@ -99,9 +99,7 @@ func (s *Service) Run(ctx context.Context) error {
 			includeBaseline: true,
 			auths:           s.coreManager.List(),
 		})
-		interval := 15 * time.Minute
-		s.coreManager.StartAutoRefresh(ctx, interval)
-		log.Infof("core auth auto-refresh started (interval=%s)", interval)
+		s.initializeAutoRefresh(ctx)
 	}
 
 	if !homeEnabled {
@@ -260,6 +258,10 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	select {
+	case <-s.drainRequested:
+		drainCtx, cancelDrain := context.WithTimeout(ctx, drainDuration())
+		defer cancelDrain()
+		return s.drain(drainCtx)
 	case <-ctx.Done():
 		log.Debug("service context cancelled, shutting down...")
 		return ctx.Err()
@@ -340,23 +342,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		}
 		s.homeLifecycleMu.Unlock()
 
-		// legacy refresh loop removed; only stopping core auth manager below
-
-		s.cfgMu.RLock()
-		watcherCancel := s.watcherCancel
-		s.cfgMu.RUnlock()
-		if watcherCancel != nil {
-			watcherCancel()
-		}
-		if s.coreManager != nil {
-			s.coreManager.StopAutoRefresh()
-		}
-		if watcher := s.currentWatcher(); watcher != nil {
-			if err := watcher.Stop(); err != nil {
-				log.Errorf("failed to stop file watcher: %v", err)
-				shutdownErr = err
-			}
-		}
+		shutdownErr = s.stopRefreshAndWatchers()
 		if s.wsGateway != nil {
 			if err := s.wsGateway.Stop(ctx); err != nil {
 				log.Errorf("failed to stop websocket gateway: %v", err)

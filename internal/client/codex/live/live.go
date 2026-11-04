@@ -21,6 +21,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/wsrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -47,6 +48,7 @@ var liveProtocolHeaders = []string{
 
 // Handler forwards Codex live session requests through the shared auth scheduler.
 type Handler struct {
+	websockets           wsrelay.DrainGroup
 	authManager          *auth.Manager
 	cfg                  *config.Config
 	sessions             *sessionStore
@@ -58,6 +60,11 @@ type Handler struct {
 	mediaRelayConfig     config.CodexLiveMediaRelayConfig
 	mediaRelayConfigured bool
 	mediaLimiter         *mediaSessionLimiter
+}
+
+// DrainWebsockets waits for realtime calls to disconnect, up to the drain deadline.
+func (h *Handler) DrainWebsockets(ctx context.Context) error {
+	return h.websockets.Drain(ctx)
 }
 
 // NewHandler creates a Codex live session handler.

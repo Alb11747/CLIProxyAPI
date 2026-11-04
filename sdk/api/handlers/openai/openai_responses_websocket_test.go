@@ -613,6 +613,128 @@ type websocketCaptureExecutor struct {
 	authIDs     []string
 }
 
+type websocketDrainExecutor struct {
+	websocketCaptureExecutor
+	release chan struct{}
+	duplex  bool
+	calls   atomic.Int32
+}
+
+func (*websocketDrainExecutor) Identifier() string { return "codex" }
+
+func (e *websocketDrainExecutor) ExecuteStream(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	e.calls.Add(1)
+	chunks := make(chan coreexecutor.StreamChunk, 2)
+	chunks <- coreexecutor.StreamChunk{Payload: []byte(`{"type":"response.created","response":{"id":"drain-response"}}`)}
+	go func() {
+		defer close(chunks)
+		select {
+		case <-e.release:
+			chunks <- coreexecutor.StreamChunk{Payload: []byte(`{"type":"response.completed","response":{"id":"drain-response","output":[]}}`)}
+			if e.duplex {
+				<-ctx.Done()
+			}
+		case <-ctx.Done():
+		}
+	}()
+	return &coreexecutor.StreamResult{Chunks: chunks}, nil
+}
+
+func TestResponsesWebsocketDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		duplex, idle, expired bool
+	}{
+		{name: "active"}, {name: "duplex active", duplex: true},
+		{name: "idle", idle: true}, {name: "duplex idle", duplex: true, idle: true},
+		{name: "deadline", expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &websocketDrainExecutor{release: make(chan struct{}), duplex: tc.duplex}
+			manager := coreauth.NewManager(nil, nil, nil)
+			manager.RegisterExecutor(exec)
+			const model = "websocket-drain-model"
+			const authID = "websocket-drain-auth"
+			_, err := manager.Register(context.Background(), &coreauth.Auth{ID: authID, Provider: "codex", Status: coreauth.StatusActive, Attributes: map[string]string{"websockets": "true"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model}})
+			defer registry.GetGlobalRegistry().UnregisterClient(authID)
+			handler := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{CodexResponseSteering: tc.duplex}, manager))
+			router := gin.New()
+			router.GET("/v1/responses", handler.ResponsesWebsocket)
+			server := httptest.NewServer(router)
+			defer server.Close()
+			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"websocket-drain-model","input":[]}`)); err != nil {
+				t.Fatal(err)
+			}
+			_, payload, err := conn.ReadMessage()
+			if err != nil || gjson.GetBytes(payload, "type").String() != "response.created" {
+				t.Fatalf("first event = %s, %v", payload, err)
+			}
+			if tc.idle {
+				close(exec.release)
+				_, payload, err = conn.ReadMessage()
+				if err != nil || gjson.GetBytes(payload, "type").String() != "response.completed" {
+					t.Fatalf("completion = %s, %v", payload, err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if tc.expired {
+				cancel()
+				ctx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				defer cancel()
+			}
+			drained := make(chan error, 1)
+			go func() { drained <- handler.DrainWebsockets(ctx) }()
+			<-handler.websockets.Signal()
+			if !tc.idle && !tc.expired {
+				select {
+				case err := <-drained:
+					t.Fatalf("drain interrupted active response: %v", err)
+				default:
+				}
+				if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"websocket-drain-model","input":[]}`)); err != nil {
+					t.Fatal(err)
+				}
+				close(exec.release)
+				_, payload, err = conn.ReadMessage()
+				if err != nil || gjson.GetBytes(payload, "type").String() != "response.completed" {
+					t.Fatalf("completion = %s, %v", payload, err)
+				}
+			}
+			_, _, err = conn.ReadMessage()
+			if err == nil {
+				t.Fatal("websocket remained open after drain")
+			}
+			if !tc.expired && !websocket.IsCloseError(err, websocket.CloseServiceRestart) {
+				t.Fatalf("close = %v, want 1012", err)
+			}
+			err = <-drained
+			if tc.expired {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("drain = %v, want deadline exceeded", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if n := exec.calls.Load(); n != 1 {
+				t.Fatalf("drain allowed %d turns, want 1", n)
+			}
+		})
+	}
+}
+
 type websocketProviderCaptureExecutor struct {
 	provider string
 	websocketCaptureExecutor

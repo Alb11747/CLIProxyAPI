@@ -496,6 +496,12 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 		return
 	}
 	closeDownstream := websocketCloseFunc("downstream", downstream)
+	_, registered := h.websockets.Register(downstream, func(error) { _ = closeUpstream() })
+	if !registered {
+		_ = closeDownstream()
+		return
+	}
+	defer h.websockets.Unregister(downstream)
 	if selection != nil {
 		if errBind := selection.Bind(closeDownstream); errBind != nil {
 			consumeSession = true
