@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -83,5 +84,28 @@ func TestRejectClaudeCloakingPreservesUncloakedRequests(t *testing.T) {
 				t.Fatalf("applyCloaking() = (%s, %v, %v), want untouched caller payload", out, cloaked, errApply)
 			}
 		})
+	}
+}
+
+func TestRejectClaudeCloakingStillRejectsForeignT3Title(t *testing.T) {
+	const userID = `{"device_id":"0000000000000000000000000000000000000000000000000000000000000000","account_uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","session_id":"11111111-2222-4333-8444-555555555555"}`
+	payload := []byte(`{"model":"claude-haiku-5-5","messages":[{"role":"user","content":[{"type":"text","text":"<session>\nName this session\n</session>\n\nWrite a title."}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.317.047; cc_entrypoint=t3-code;"},{"type":"text","text":"You are another client."},{"type":"text","text":"You are naming a coding session so the user can pick it out of a long list of sessions."}],"tools":[],"metadata":{"user_id":` + fmt.Sprintf("%q", userID) + `},"max_tokens":128000,"output_config":{"effort":"medium"},"stream":true}`)
+	headers := http.Header{}
+	for name, value := range map[string]string{
+		"User-Agent": "claude-cli/2.1.317 (external, t3-code)", "X-App": "cli",
+		"Anthropic-Beta": "interleaved-thinking-2025-05-14,effort-2025-11-24", "Anthropic-Version": "2023-06-01",
+		"Accept": "application/json", "Content-Type": "application/json", "Accept-Encoding": "gzip, deflate, br, zstd",
+		"Anthropic-Dangerous-Direct-Browser-Access": "true", "X-Claude-Code-Session-Id": "11111111-2222-4333-8444-555555555555",
+		"X-Stainless-Lang": "js", "X-Stainless-Runtime": "node", "X-Stainless-Retry-Count": "0", "X-Stainless-Timeout": "3600",
+		"X-Stainless-Package-Version": "0.128.0", "X-Stainless-Runtime-Version": "v26.12.1", "X-Stainless-OS": "Linux", "X-Stainless-Arch": "x64",
+	} {
+		headers.Set(name, value)
+	}
+	detection := helps.DetectClaudeCodeRequest(headers, payload, false)
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{"cloak_mode": "always"}}
+	_, _, err := applyCloaking(context.Background(), &config.Config{RejectClaudeCloaking: true}, auth, payload, "test-key", detection.Confirmed, false)
+	var scoped cliproxyexecutor.RequestScopedError
+	if err == nil || !errors.As(err, &scoped) || !scoped.IsRequestScoped() || !strings.Contains(err.Error(), "would require cloaking") {
+		t.Fatalf("error = %v, want request-scoped cloaking rejection for foreign T3 title", err)
 	}
 }
