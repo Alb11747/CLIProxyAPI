@@ -1,14 +1,38 @@
 package auth
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestCodexClientSIWCRouting(t *testing.T) {
+	auth := &Auth{Provider: "codex", Metadata: map[string]any{"use_siwc": true}}
+	for _, test := range []struct {
+		userAgent string
+		useSIWC   bool
+	}{
+		{"T3 Code/0.167.0 (Linux; x86_64)", false},
+		{"  t3 CODE/0.167.0  ", false},
+		{"codex_cli_rs/0.167.0", false},
+		{"curl/8.0 (T3 Code integration)", true},
+		{"T3 Code", true},
+		{"", true},
+	} {
+		t.Run(test.userAgent, func(t *testing.T) {
+			headers := http.Header{"User-Agent": []string{test.userAgent}}
+			if got := IsCodexUseSIWCForRequest(context.Background(), auth, headers); got != test.useSIWC {
+				t.Fatalf("use SIWC = %v, want %v", got, test.useSIWC)
+			}
+		})
+	}
+}
 
 func TestRequestRetryOverride(t *testing.T) {
 	var unset *Auth

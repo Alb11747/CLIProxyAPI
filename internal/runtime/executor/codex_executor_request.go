@@ -153,6 +153,9 @@ func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Form
 	if cache.ID == "" {
 		cache.ID = helps.ProviderSessionUUID("codex", req.Metadata)
 	}
+	if sharedKey := helps.CodexSharedPromptCacheKey(ctx, from, headers); sharedKey != "" {
+		cache.ID = sharedKey
+	}
 
 	if cache.ID != "" {
 		rawJSON = helps.SetStringIfDifferent(rawJSON, "prompt_cache_key", cache.ID)
@@ -449,7 +452,11 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 	misc.EnsureHeader(r.Header, ginHeaders, "X-Client-Request-Id", "")
 	misc.EnsureHeader(r.Header, ginHeaders, "X-Codex-Window-Id", "")
 	misc.EnsureHeader(r.Header, ginHeaders, "Thread-Id", "")
-	misc.EnsureHeader(r.Header, ginHeaders, "Session-Id", "")
+	// Keep the builder's opt-in affinity; ordinary requests still forward their native session ID.
+	sharedKey := helps.CodexSharedPromptCacheKey(r.Context(), sdktranslator.FormatOpenAIResponse, ginHeaders)
+	if sharedKey == "" || r.Header.Get("Session-Id") != sharedKey {
+		misc.EnsureHeader(r.Header, ginHeaders, "Session-Id", "")
+	}
 	misc.EnsureHeader(r.Header, ginHeaders, "X-Openai-Internal-Codex-Responses-Lite", "")
 
 	cfgUserAgent, _ := codexHeaderDefaults(cfg, auth)

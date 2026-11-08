@@ -145,6 +145,16 @@ CLIProxyAPI Guides: [https://help.router-for.me/](https://help.router-for.me/)
 
 [Claude Code with a Codex backend](examples/claude-code-codex/README.md): optional visible progress, classifier routing, image-tool pass-through, and latency diagnostics.
 
+Native Codex clients, including T3 Code, can opt into cross-thread prompt-cache
+reuse by sending `X-CPA-Codex-Cache-Scope: <stable-workspace-scope>` on Responses
+requests. The proxy derives an upstream cache key from the authenticated client
+API key and scope; different client keys and scopes remain separate. This changes
+only the outbound `prompt_cache_key` and cache-affinity session header, preserving
+conversation IDs, account routing, turn state, and execution sessions. Other
+request formats and clients are unchanged. Use a scope shared by conversations
+with reusable prefixes; cache reuse still requires matching prompt content.
+Operator payload rules retain final precedence.
+
 ## Management API
 
 see [MANAGEMENT_API.md](https://help.router-for.me/management/api)

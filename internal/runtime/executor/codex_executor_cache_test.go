@@ -1,20 +1,109 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	"github.com/tidwall/gjson"
 )
+
+func TestCodexCacheScopePreservesConversationBoundaries(t *testing.T) {
+	for _, transport := range []string{"http", "websocket"} {
+		t.Run(transport, func(t *testing.T) {
+			ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ginCtx.Set("userApiKey", "client-key")
+			ctx := context.WithValue(context.Background(), "gin", ginCtx)
+			cfg := &config.Config{Codex: config.CodexConfig{DisableCodexCloaking: true}}
+			headers := http.Header{
+				"User-Agent":                []string{"T3 Code/0.167.0"},
+				helps.CodexCacheScopeHeader: []string{"workspace"},
+				"X-Codex-Turn-State":        []string{"native-state"},
+			}
+			var sharedKey string
+			for _, conversation := range []string{"thread-a", "thread-b"} {
+				headers.Set("Session-Id", conversation)
+				headers.Set("Conversation_id", conversation)
+				originalHeaders := headers.Clone()
+				payload := []byte(`{"model":"gpt-6.1-sol","prompt_cache_key":"` + conversation + `","input":[]}`)
+				originalPayload := append([]byte(nil), payload...)
+				req := cliproxyexecutor.Request{Model: "gpt-6.1-sol", Payload: payload, Metadata: map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: conversation}}
+				var body []byte
+				var outgoingHeaders http.Header
+				if transport == "http" {
+					httpReq, outgoing, err := (&CodexExecutor{cfg: cfg}).cacheHelper(ctx, sdktranslator.FormatOpenAIResponse, "https://example.com/responses", req, payload, nil, headers)
+					if err != nil {
+						t.Fatal(err)
+					}
+					applyCodexHeaders(httpReq, nil, "", true, cfg, headers)
+					body, outgoingHeaders = outgoing, httpReq.Header
+					if errClose := httpReq.Body.Close(); errClose != nil {
+						t.Fatal(errClose)
+					}
+				} else {
+					var err error
+					body, outgoingHeaders, err = applyCodexPromptCacheHeadersWithContext(ctx, sdktranslator.FormatOpenAIResponse, req, payload, headers)
+					if err != nil {
+						t.Fatal(err)
+					}
+					outgoingHeaders = applyCodexWebsocketHeaders(ctx, outgoingHeaders, nil, "", cfg, true, headers)
+					if got := outgoingHeaders.Get("Conversation_id"); got != conversation {
+						t.Fatalf("conversation ID = %q, want %q", got, conversation)
+					}
+				}
+				key := gjson.GetBytes(body, "prompt_cache_key").String()
+				if key == "" || key == conversation || (sharedKey != "" && key != sharedKey) {
+					t.Fatalf("shared cache key = %q, previous %q", key, sharedKey)
+				}
+				sharedKey = key
+				sessionHeader := "Session-Id"
+				if transport == "websocket" {
+					sessionHeader = "session_id"
+				}
+				if got := helps.HeaderValueCaseInsensitive(outgoingHeaders, sessionHeader); got != key {
+					t.Fatalf("cache-affinity header = %q, want %q", got, key)
+				}
+				if got := outgoingHeaders.Get("X-Codex-Turn-State"); got != "native-state" {
+					t.Fatalf("turn state = %q, want native-state", got)
+				}
+				if !bytes.Equal(payload, originalPayload) || !reflect.DeepEqual(headers, originalHeaders) || req.Metadata[cliproxyexecutor.ExecutionSessionMetadataKey] != conversation {
+					t.Fatal("shared cache affinity changed inbound conversation state")
+				}
+			}
+		})
+	}
+}
+
+func TestCodexCacheScopePayloadOverrideRemainsFinal(t *testing.T) {
+	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ginCtx.Set("userApiKey", "client-key")
+	ctx := context.WithValue(context.Background(), "gin", ginCtx)
+	headers := http.Header{"User-Agent": []string{"T3 Code/0.167.0"}, helps.CodexCacheScopeHeader: []string{"workspace"}}
+	req := cliproxyexecutor.Request{Model: "gpt-6.1-sol", Payload: []byte(`{"model":"gpt-6.1-sol","prompt_cache_key":"thread-a"}`)}
+	cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "gpt-6.1-sol"}}, Params: map[string]any{"prompt_cache_key": "operator-key"}}}}}
+	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(cfg, "codex", req.Model, "codex", "", req.Payload, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, Headers: headers}))
+	httpReq, body, err := (&CodexExecutor{cfg: cfg}).cacheHelper(ctx, sdktranslator.FormatOpenAIResponse, "https://example.com/responses", req, req.Payload, nil, headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errClose := httpReq.Body.Close(); errClose != nil {
+		t.Fatal(errClose)
+	}
+	if got := gjson.GetBytes(body, "prompt_cache_key").String(); got != "operator-key" {
+		t.Fatalf("operator cache key = %q, want operator-key", got)
+	}
+}
 
 func TestCodexExecutorCacheHelper_OpenAIChatCompletions_StablePromptCacheKeyFromAPIKey(t *testing.T) {
 	recorder := httptest.NewRecorder()
