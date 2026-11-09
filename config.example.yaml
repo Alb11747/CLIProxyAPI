@@ -378,6 +378,14 @@ upstream:
     websocket-compression: true
     # Disable forcing the official Codex User-Agent and Originator headers on HTTP/SSE and WebSocket requests.
     disable-codex-cloaking: false
+    # One hot-reloadable mode for all Codex and official OpenAI requests:
+    # client-identity: desktop  # or passthrough (preserves caller identity)
+    # An omitted mode retains legacy behavior and credential cloaking settings.
+    # Desktop version stays here; empty values remove stale headers.
+    # identity-headers:
+    #   Originator: "Codex Desktop"
+    #   User-Agent: "Codex Desktop/0.167.0-alpha.3.2 (Windows 10.0.26200; x86_64) dumb (Codex Desktop; 0.167.0-alpha.3.2)"
+    #   Version: ""
     # Hold back the frames that carry nothing the client has seen - the handshake (response.created,
     # response.in_progress, the websocket metadata frames), keepalive heartbeats, and the *.added
     # announcements of an item or part that is still empty - until the upstream emits its first

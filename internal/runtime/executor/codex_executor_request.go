@@ -73,6 +73,10 @@ func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Aut
 	if req == nil {
 		return nil
 	}
+	clientHeaders := util.ResolveClientHeaders(req)
+	if clientHeaders == nil {
+		clientHeaders = req.Header.Clone()
+	}
 	apiKey, _ := codexCredsForRequest(req.Context(), auth, req.Header)
 	if codexUseSIWCForRequest(req.Context(), auth, req.Header) && req.URL != nil && req.URL.Scheme == "https" &&
 		req.URL.Host == "chatgpt.com" && req.URL.Path == "/backend-api/codex/alpha/search" {
@@ -94,6 +98,7 @@ func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Aut
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(req, attrs)
+	applyConfiguredCodexIdentity(req.Header, e.cfg, clientHeaders)
 	alignCodexContentEncoding(req)
 	return nil
 }
@@ -440,6 +445,7 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 			attrs = auth.Attributes
 		}
 		util.ApplyCustomHeadersFromAttrs(r, attrs, ginHeaders)
+		applyConfiguredCodexIdentity(r.Header, cfg, ginHeaders)
 		return
 	}
 
@@ -488,6 +494,7 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 	}
 	util.ApplyCustomHeadersFromAttrs(r, attrs, ginHeaders)
 	applyCodexCloakingHeaders(r.Header, cfg, auth)
+	applyConfiguredCodexIdentity(r.Header, cfg, ginHeaders)
 }
 
 const codexRoutingHintHeader = "X-Codex-Routing-Hint"
@@ -543,6 +550,9 @@ func codexOperatorHeaderValue(ctx context.Context, auth *cliproxyauth.Auth, clie
 }
 
 func isCodexCloakingDisabled(cfg *config.Config, auth *cliproxyauth.Auth) bool {
+	if cfg != nil && cfg.Codex.ClientIdentity != "" {
+		return true // The global mode owns identity instead of legacy cloaking.
+	}
 	if auth != nil && auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
 		cfg = cfg.ForAPIKey()
 	}
@@ -563,11 +573,39 @@ func isCodexCloakingDisabled(cfg *config.Config, auth *cliproxyauth.Auth) bool {
 }
 
 func applyCodexCloakingHeaders(headers http.Header, cfg *config.Config, auth *cliproxyauth.Auth) {
-	if headers == nil || cfg == nil || isCodexCloakingDisabled(cfg, auth) {
+	if headers == nil || cfg == nil {
 		return
 	}
-	headers.Set("User-Agent", codexUserAgent)
-	headers.Set("Originator", codexOriginator)
+	if !isCodexCloakingDisabled(cfg, auth) {
+		headers.Set("User-Agent", codexUserAgent)
+		headers.Set("Originator", codexOriginator)
+	}
+}
+
+// Configured identity has global precedence over credential and model defaults.
+func applyConfiguredCodexIdentity(headers http.Header, cfg *config.Config, client http.Header) {
+	if cfg == nil {
+		return
+	}
+	if cfg.Codex.ClientIdentity == "passthrough" {
+		for _, name := range []string{"Originator", "User-Agent", "Version"} {
+			deleteHeaderCaseInsensitive(headers, name)
+			if values := client.Values(name); len(values) > 0 {
+				headers[name] = append([]string(nil), values...)
+			}
+		}
+		return
+	}
+	if cfg.Codex.ClientIdentity != "desktop" {
+		return
+	}
+	for name, value := range cfg.Codex.IdentityHeaders {
+		if value == "" {
+			deleteHeaderCaseInsensitive(headers, name)
+		} else {
+			setHeaderCasePreserved(headers, name, value)
+		}
+	}
 }
 
 func normalizeCodexInstructions(body []byte, nativeRequest ...bool) []byte {
