@@ -94,6 +94,7 @@ type CatalogRefreshResult struct {
 	Catalog          string                         `json:"catalog"`
 	CodexCatalog     string                         `json:"codex_catalog"`
 	DevinCatalog     string                         `json:"devin_catalog"`
+	ClaudeProfile    string                         `json:"claude_profile"`
 	Sources          CatalogSources                 `json:"sources"`
 	Catalogs         map[string]CatalogSourceStatus `json:"catalogs"`
 	ChangedProviders []string                       `json:"changed_providers"`
@@ -440,12 +441,14 @@ func RefreshModelCatalogsWithPolicy(ctx context.Context, fallbackSources Catalog
 		generalStatus CatalogSourceStatus
 		codexStatus   CatalogSourceStatus
 		devinStatus   CatalogSourceStatus
+		claudeStatus  CatalogSourceStatus
 		errGeneral    error
 		errCodex      error
 		errDevin      error
+		errClaude     error
 		wg            sync.WaitGroup
 	)
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		generalStatus, errGeneral = generalCatalogUpdater.refreshOnDemand(ctx, effectiveFallback.Catalog, modelsURLs)
@@ -458,6 +461,10 @@ func RefreshModelCatalogsWithPolicy(ctx context.Context, fallbackSources Catalog
 		defer wg.Done()
 		devinStatus, errDevin = devinCatalogUpdater.refreshOnDemand(ctx, effectiveFallback.DevinCatalog, devinModelsURLs)
 	}()
+	go func() {
+		defer wg.Done()
+		claudeStatus, errClaude = claudeProfileUpdater.refreshOnDemand(ctx, effectiveFallback.ClaudeProfile, nil)
+	}()
 	wg.Wait()
 
 	var changed []string
@@ -469,22 +476,25 @@ func RefreshModelCatalogsWithPolicy(ctx context.Context, fallbackSources Catalog
 	}
 
 	result := CatalogRefreshResult{
-		Catalog:      generalStatus.Source,
-		CodexCatalog: codexStatus.Source,
-		DevinCatalog: devinStatus.Source,
+		Catalog:       generalStatus.Source,
+		CodexCatalog:  codexStatus.Source,
+		DevinCatalog:  devinStatus.Source,
+		ClaudeProfile: claudeStatus.Source,
 		Sources: CatalogSources{
-			Catalog:      generalStatus.Source,
-			CodexCatalog: codexStatus.Source,
-			DevinCatalog: devinStatus.Source,
+			Catalog:       generalStatus.Source,
+			CodexCatalog:  codexStatus.Source,
+			DevinCatalog:  devinStatus.Source,
+			ClaudeProfile: claudeStatus.Source,
 		},
 		Catalogs: map[string]CatalogSourceStatus{
-			"catalog":       generalStatus,
-			"codex-catalog": codexStatus,
-			"devin-catalog": devinStatus,
+			"catalog":        generalStatus,
+			"codex-catalog":  codexStatus,
+			"devin-catalog":  devinStatus,
+			"claude-profile": claudeStatus,
 		},
 		ChangedProviders: changed,
 	}
-	return result, errors.Join(errGeneral, errCodex, errDevin)
+	return result, errors.Join(errGeneral, errCodex, errDevin, errClaude)
 }
 
 func configureCatalogs(ctx context.Context, sources CatalogSources, local, home bool) {
@@ -496,6 +506,7 @@ func configureCatalogs(ctx context.Context, sources CatalogSources, local, home 
 	generalCatalogUpdater.configure(ctx, sources.Catalog)
 	codexCatalogUpdater.configure(ctx, sources.CodexCatalog)
 	devinCatalogUpdater.configure(ctx, sources.DevinCatalog)
+	claudeProfileUpdater.configure(ctx, sources.ClaudeProfile)
 }
 
 func effectiveCatalogSources(sources CatalogSources, local, home bool) CatalogSources {
@@ -511,7 +522,13 @@ func effectiveCatalogSources(sources CatalogSources, local, home bool) CatalogSo
 		general = "disabled"
 		devin = "disabled"
 	}
-	return CatalogSources{Catalog: general, CodexCatalog: selectSource(sources.CodexCatalog), DevinCatalog: devin}
+	// No maintained remote Claude profile feed exists. Default to the bundled
+	// measured tuple; operators can supply a file or URL updated independently.
+	claudeProfile := sources.ClaudeProfile
+	if claudeProfile == "" {
+		claudeProfile = embeddedCatalogSource
+	}
+	return CatalogSources{Catalog: general, CodexCatalog: selectSource(sources.CodexCatalog), DevinCatalog: devin, ClaudeProfile: claudeProfile}
 }
 
 func validateDevinCatalogBytes(data []byte) error {

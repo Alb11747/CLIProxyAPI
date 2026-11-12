@@ -13,6 +13,15 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
+// Fixed measured fixture values; production defaults come from the profile JSON.
+const (
+	defaultClaudeFingerprintUserAgent      = "claude-cli/2.1.280 (external, cli)"
+	defaultClaudeFingerprintPackageVersion = "0.112.1"
+	defaultClaudeFingerprintRuntimeVersion = "v26.3.0"
+	defaultClaudeFingerprintOS             = "MacOS"
+	defaultClaudeFingerprintArch           = "arm64"
+)
+
 type fakeClaudeDeviceProfileKVClient struct {
 	values        map[string][]byte
 	getErr        error

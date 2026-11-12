@@ -16,18 +16,14 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 const (
-	defaultClaudeFingerprintUserAgent      = "claude-cli/2.1.280 (external, cli)"
-	defaultClaudeFingerprintPackageVersion = "0.112.1"
-	defaultClaudeFingerprintRuntimeVersion = "v26.3.0"
-	defaultClaudeFingerprintOS             = "MacOS"
-	defaultClaudeFingerprintArch           = "arm64"
-	claudeDeviceProfileTTL                 = 7 * 24 * time.Hour
-	claudeDeviceProfileLockTTL             = 5 * time.Second
-	claudeDeviceProfileCleanupPeriod       = time.Hour
+	claudeDeviceProfileTTL           = 7 * 24 * time.Hour
+	claudeDeviceProfileLockTTL       = 5 * time.Second
+	claudeDeviceProfileCleanupPeriod = time.Hour
 )
 
 var (
@@ -138,18 +134,44 @@ func defaultClaudeDeviceProfile(cfg *config.Config) ClaudeDeviceProfile {
 		hd = cfg.ClaudeHeaderDefaults
 	}
 
+	baseline := registry.GetClaudeCodeProfile()
+	if cfg != nil && cfg.ClaudeProfileSnapshot != nil {
+		baseline.UserAgent = cfg.ClaudeProfileSnapshot.UserAgent
+		baseline.PackageVersion = cfg.ClaudeProfileSnapshot.PackageVersion
+		baseline.RuntimeVersion = cfg.ClaudeProfileSnapshot.RuntimeVersion
+		baseline.OS = cfg.ClaudeProfileSnapshot.OS
+		baseline.Arch = cfg.ClaudeProfileSnapshot.Arch
+	}
 	profile := ClaudeDeviceProfile{
-		UserAgent:      hdrDefault(hd.UserAgent, defaultClaudeFingerprintUserAgent),
-		PackageVersion: hdrDefault(hd.PackageVersion, defaultClaudeFingerprintPackageVersion),
-		RuntimeVersion: hdrDefault(hd.RuntimeVersion, defaultClaudeFingerprintRuntimeVersion),
-		OS:             hdrDefault(hd.OS, defaultClaudeFingerprintOS),
-		Arch:           hdrDefault(hd.Arch, defaultClaudeFingerprintArch),
+		UserAgent:      hdrDefault(hd.UserAgent, baseline.UserAgent),
+		PackageVersion: hdrDefault(hd.PackageVersion, baseline.PackageVersion),
+		RuntimeVersion: hdrDefault(hd.RuntimeVersion, baseline.RuntimeVersion),
+		OS:             hdrDefault(hd.OS, baseline.OS),
+		Arch:           hdrDefault(hd.Arch, baseline.Arch),
 	}
 	if version, ok := parseClaudeCLIVersion(profile.UserAgent); ok {
 		profile.version = version
 		profile.hasVersion = true
 	}
 	return profile
+}
+
+// SnapshotClaudeProfileConfig keeps billing metadata, detection and headers on
+// the same baseline even if the catalog refreshes while a request is built.
+func SnapshotClaudeProfileConfig(cfg *config.Config) *config.Config {
+	if cfg != nil && cfg.ClaudeProfileSnapshot != nil {
+		return cfg
+	}
+	snapshot := config.Config{}
+	if cfg != nil {
+		snapshot = *cfg
+	}
+	baseline := registry.GetClaudeCodeProfile()
+	snapshot.ClaudeProfileSnapshot = &config.ClaudeHeaderDefaults{
+		UserAgent: baseline.UserAgent, PackageVersion: baseline.PackageVersion,
+		RuntimeVersion: baseline.RuntimeVersion, OS: baseline.OS, Arch: baseline.Arch,
+	}
+	return &snapshot
 }
 
 // mapStainlessOS maps runtime.GOOS to Stainless SDK OS names.
@@ -641,7 +663,13 @@ func DefaultClaudeVersion(cfg *config.Config) string {
 	if version, ok := parseClaudeCLIVersion(profile.UserAgent); ok {
 		return strconv.Itoa(version.major) + "." + strconv.Itoa(version.minor) + "." + strconv.Itoa(version.patch)
 	}
-	return "2.1.280"
+	// An operator may override User-Agent with a non-versioned value. Billing
+	// still needs the version from the current validated software baseline.
+	baseline := registry.GetClaudeCodeProfile().UserAgent
+	if cfg != nil && cfg.ClaudeProfileSnapshot != nil {
+		baseline = cfg.ClaudeProfileSnapshot.UserAgent
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(baseline, "claude-cli/"), " (external, cli)")
 }
 
 func ApplyClaudeDefaultDeviceProfileHeaders(r *http.Request, cfg *config.Config) {

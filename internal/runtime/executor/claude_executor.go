@@ -37,6 +37,12 @@ type ClaudeExecutor struct {
 	oauthToolAliases *claudeOAuthToolAliasStore
 }
 
+func (e *ClaudeExecutor) withProfileSnapshot() *ClaudeExecutor {
+	snapshot := *e
+	snapshot.cfg = helps.SnapshotClaudeProfileConfig(e.cfg)
+	return &snapshot
+}
+
 type claudeOAuthCancellationError struct {
 	cause error
 }

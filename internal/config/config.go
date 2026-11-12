@@ -12,6 +12,9 @@ type ServerResponseCompression = ResponseCompressionConfig
 
 // Config represents the application's configuration, loaded from a YAML file.
 type Config struct {
+	// ClaudeProfileSnapshot pins the refreshable software baseline for one
+	// request. It is runtime state, never persisted or shared with the watcher.
+	ClaudeProfileSnapshot *ClaudeHeaderDefaults `yaml:"-" json:"-"`
 	// ServerResponseCompression is the JSON-visible mirror of the downstream
 	// response compression settings (YAML: server.response-compression).
 	ServerResponseCompression ResponseCompressionConfig `yaml:"-" json:"response-compression"`

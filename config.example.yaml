@@ -19,6 +19,16 @@ models:
   catalog: ""
   codex-catalog: ""
   devin-catalog: ""
+  # Claude Code software fingerprint baseline. Empty uses the bundled profile;
+  # there is currently no official remote profile feed. Set an absolute JSON
+  # file path or trusted http(s) URL to refresh at startup and every 3 hours.
+  # See internal/registry/models/claude_code_profile.json for the schema.
+  # Invalid/unavailable updates keep the last valid profile. Existing Claude
+  # header-defaults override individual profile fields. Profile updates change
+  # software versions/platform only; protocol and beta behavior remain in code.
+  # This source refreshes independently of the Codex catalog; failures in one
+  # source do not prevent the other from updating.
+  claude-profile: ""
 
 # Listener, TLS, network discovery, and server operation.
 server:
@@ -491,7 +501,8 @@ upstream:
     # anything else is dropped so the outgoing set stays one a real client could produce.
     # Other Anthropic-compatible upstreams still forward caller betas verbatim.
     #
-    # Shared Claude CLI fingerprint defaults. Update only after measuring a new Claude Code release.
+    # Shared Claude CLI fingerprint overrides. Unset fields follow models.claude-profile.
+    # Update the profile or these overrides only after measuring a new Claude Code release.
     # Unconfirmed clients use this CLI baseline. Verified native Claude Code CLI, sdk-cli,
     # sdk-ts, and VSCode requests preserve their measured entrypoint when the Claude Code version is a
     # patch release in the configured major/minor line at or above this baseline. Older versions

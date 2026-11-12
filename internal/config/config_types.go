@@ -151,7 +151,8 @@ func (c ClaudeConfig) SessionDatePinRetention() time.Duration {
 	return time.Duration(days) * 24 * time.Hour
 }
 
-// ClaudeHeaderDefaults configures the measured Claude Code software baseline.
+// ClaudeHeaderDefaults overrides fields of the refreshable Claude Code software
+// baseline selected by models.claude-profile.
 // Verified native requests preserve their entrypoint and software shape only when their
 // Claude Code, package, and runtime versions exactly match this baseline; unmeasured
 // versions use the configured values. Timeout remains a fallback. Stabilized profiles
