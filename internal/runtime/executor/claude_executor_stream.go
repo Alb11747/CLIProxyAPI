@@ -248,6 +248,9 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	if touchedPayloadPaths["diagnostics"] {
 		diagnosticsState = claudeDiagnosticsRequestState{}
 	}
+	// After payload rules so the directive matches the final top-level effort,
+	// and before CCH signing, which must cover it.
+	bodyForUpstream = e.applyPerTurnEffortIfEnabled(baseURL, originalPayload, bodyForUpstream)
 	extraBetas, bodyForUpstream = extractAndRemoveBetas(bodyForUpstream)
 	bodyForUpstream = stripPromptCacheOptions(bodyForUpstream)
 	if cchSigning {

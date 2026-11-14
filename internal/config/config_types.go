@@ -126,6 +126,11 @@ type ClaudeConfig struct {
 	// switches. A nil value (unset) defaults to 7 days; an explicit 0 keeps
 	// the continuity-scoped pin (1h lifetime).
 	SessionDatePinDays *int `yaml:"session-date-pin-days" json:"session-date-pin-days"`
+	// PerTurnEffort sends effort changes inside the conversation, as native
+	// Claude Code does outside gateway mode, so switching effort keeps the
+	// prompt cache. It applies to verified models on api.anthropic.com only.
+	// Default false sends requests unchanged.
+	PerTurnEffort bool `yaml:"per-turn-effort" json:"per-turn-effort"`
 }
 
 // DefaultClaudeSessionDatePinDays is the session date pin retention applied

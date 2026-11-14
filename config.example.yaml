@@ -479,6 +479,17 @@ upstream:
     # prompt cache. Default 7; an explicit 0 keeps the continuity-scoped pin (1h lifetime).
     session-date-pin-days: 7
 
+    # When true, send effort changes inside the conversation, as native Claude Code does
+    # outside gateway mode: messages[].output_config.effort on the system message of the turn
+    # where the effort became active, plus the per-turn-control beta. Switching effort then
+    # keeps the prompt cache instead of re-reading from the first assistant turn. Gateway-mode
+    # clients (CLAUDE_CODE_USE_GATEWAY=1) keep their structured rate-limit events. Applies on
+    # api.anthropic.com to Haiku 5.5, Sonnet 5.5, Opus 5.5 and Fable 5.x; callers that send their
+    # own directives are untouched. Directive positions are kept in memory for 2h per
+    # conversation. Hot-reloadable; management API: GET/PUT /v0/management/claude-per-turn-effort.
+    # Default false sends requests unchanged.
+    per-turn-effort: false
+
     # When true, disable Claude request cloaking on OAuth and API-key CLI profiles (the Claude Code CLI disguise and
     # system prompt replacement), so the original system prompt is passed through to Claude as-is.
     # Credential attributes and explicit per-key cloak modes override this shared default.

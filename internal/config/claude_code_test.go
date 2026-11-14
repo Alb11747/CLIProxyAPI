@@ -182,3 +182,26 @@ func TestParseConfigBytesClaudeToolSearch(t *testing.T) {
 		})
 	}
 }
+
+func TestParseConfigBytesClaudePerTurnEffort(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{name: "defaults to false", yaml: "port: 8317\n", want: false},
+		{name: "v8 layout", yaml: "config-version: 8\nupstream:\n  claude:\n    per-turn-effort: true\n", want: true},
+		{name: "v8 explicit false", yaml: "config-version: 8\nupstream:\n  claude:\n    per-turn-effort: false\n", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, errParse := ParseConfigBytes([]byte(tt.yaml))
+			if errParse != nil {
+				t.Fatalf("ParseConfigBytes() error = %v", errParse)
+			}
+			if got := cfg.Claude.PerTurnEffort; got != tt.want {
+				t.Fatalf("cfg.Claude.PerTurnEffort = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
