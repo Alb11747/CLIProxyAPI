@@ -193,6 +193,9 @@ func (s *Service) handleAuthUpdates(ctx context.Context, updates []watcher.AuthU
 						return
 					}
 					s.completeModelRegistrationForAuthWithCache(registrationCtx, authForRegistration, compatCache)
+					if modelRegistrationTaskPostRunHook != nil {
+						modelRegistrationTaskPostRunHook(authID)
+					}
 				},
 				done: func() {
 					if wait.ch != nil {
