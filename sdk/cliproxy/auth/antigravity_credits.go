@@ -64,6 +64,21 @@ func SetAntigravityCreditsHint(authID string, hint AntigravityCreditsHint) {
 	antigravityCreditsHintByAuth.Store(authID, hint)
 }
 
+// InvalidateAntigravityCreditsHint clears an observed hint without overwriting a
+// concurrently refreshed balance in the local cache.
+func InvalidateAntigravityCreditsHint(authID string, observed AntigravityCreditsHint) {
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return
+	}
+	if _, homeMode, _ := homekv.CurrentKVClient(); homeMode {
+		// Preserve the best-effort shared KV behavior for Home installations.
+		SetAntigravityCreditsHint(authID, AntigravityCreditsHint{})
+		return
+	}
+	antigravityCreditsHintByAuth.CompareAndSwap(authID, observed, AntigravityCreditsHint{UpdatedAt: time.Now()})
+}
+
 // GetAntigravityCreditsHint returns the latest known AI credits state for an auth.
 func GetAntigravityCreditsHint(authID string) (AntigravityCreditsHint, bool) {
 	hint, ok, err := GetAntigravityCreditsHintRequired(context.Background(), authID)
