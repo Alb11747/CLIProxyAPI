@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -215,7 +216,7 @@ func TestCodexCapacityWaitCancelsWhileWaiting(t *testing.T) {
 			identifier: "codex",
 			streamFn: func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
 				cliproxyexecutor.MarkUpstreamAttempt(ctx)
-				logging.SetResponseHeaders(ctx, http.Header{"Retry-After": {"120"}})
+				logging.SetResponseHeaders(ctx, http.Header{"Retry-After": {"10"}})
 				attempted <- struct{}{}
 				return nil, overloadStatusError()
 			},
@@ -339,4 +340,39 @@ func TestCodexCapacityWaitDoesNotReplayUnsafeFailures(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestCodexCapacityWaitReturnsRetryableOverloadBeforeClientIdleTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _ := newCodexCapacityWaitTestManager(t, true, 1)
+		calls := 0
+		m.RegisterExecutor(&customStreamMockExecutor{
+			identifier: "codex",
+			streamFn: func(ctx context.Context, _ *Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+				calls++
+				if req.Model != capacityWaitTestModel {
+					t.Fatalf("sent the wrong model: %q", req.Model)
+				}
+				cliproxyexecutor.MarkUpstreamAttempt(ctx)
+				logging.SetResponseHeaders(ctx, http.Header{"Retry-After": {"301"}})
+				return nil, overloadStatusError()
+			},
+		})
+		// The upstream asks for a longer wait than Codex 0.171's default
+		// first stream event / idle timeout. Virtual time tests both limits.
+		const clientIdleTimeout = 5 * time.Minute
+		ctx, cancel := context.WithTimeout(context.Background(), clientIdleTimeout)
+		defer cancel()
+		started := time.Now()
+		_, err := m.ExecuteStream(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: capacityWaitTestModel}, cliproxyexecutor.Options{})
+		if err == nil || statusCodeFromError(err) != 503 || !strings.Contains(err.Error(), `"code":"server_is_overloaded"`) {
+			t.Fatalf("wanted a retryable Codex overload before timeout, got %v", err)
+		}
+		if retryAfter := SafeResponseHeaders(err).Get("Retry-After"); retryAfter != "301" {
+			t.Fatalf("Retry-After %q, want the upstream recovery delay", retryAfter)
+		}
+		if calls != 1 || time.Since(started) >= clientIdleTimeout || ctx.Err() != nil {
+			t.Fatalf("proxy let the client time out or sent another upstream attempt: calls=%d elapsed=%v", calls, time.Since(started))
+		}
+	})
 }

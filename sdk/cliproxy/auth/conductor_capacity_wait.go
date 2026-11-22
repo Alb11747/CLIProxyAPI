@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"strconv"
@@ -17,6 +18,11 @@ import (
 
 const minCodexCapacityRetryDelay = time.Second
 
+// Codex 0.171.0 waits five minutes for a stream event by default. T3 gives
+// turn/start two minutes to acknowledge. Leave room for connection and upstream
+// work by handing longer cooldowns back to the client before either deadline.
+const codexCapacityWaitBudget = 20 * time.Second
+
 type codexCapacityWaitKey struct{}
 
 // Only the synchronous pre-output path updates this request's retry state.
@@ -25,6 +31,8 @@ type codexCapacityWait struct {
 	model        string
 	requestModel string
 	retryAt      map[string]time.Time
+	deadline     time.Time
+	attempt      int
 }
 
 // Only explicitly Codex routes opt in. A retry never widens the provider set.
@@ -34,7 +42,7 @@ func (m *Manager) withCodexCapacityWait(ctx context.Context, providers []string)
 		cfg == nil || !cfg.Codex.WaitForModelCapacity || m.HomeEnabled() {
 		return ctx, nil
 	}
-	wait := &codexCapacityWait{retryAt: make(map[string]time.Time)}
+	wait := &codexCapacityWait{retryAt: make(map[string]time.Time), deadline: time.Now().Add(codexCapacityWaitBudget)}
 	return context.WithValue(ctx, codexCapacityWaitKey{}, wait), wait
 }
 
@@ -67,11 +75,38 @@ func (w *codexCapacityWait) filterModels(models []string) []string {
 	return nil
 }
 
-func waitForCodexCapacity(ctx context.Context, delay time.Duration) error {
-	if err := waitForCooldown(ctx, delay, math.MaxInt64); err != nil {
+func (w *codexCapacityWait) wait(ctx context.Context, routeModel string, delay time.Duration) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return ctx.Err()
+	w.attempt++
+	model := w.model
+	if model == "" {
+		model = routeModel
+	}
+	entry := logEntryWithRequestID(ctx).WithField("model", model).WithField("attempt", w.attempt)
+	remaining := time.Until(w.deadline)
+	if delay > remaining {
+		entry.WithField("retry_after", delay.String()).Info("Codex model capacity wait deferred to client")
+		return withTrustedRetryAfter(&Error{
+			// HTTP headers may already have been flushed by an SSE keepalive.
+			// The Codex SSE parser also reads Retry-After from the error body.
+			Message: fmt.Sprintf(`{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"The requested Codex model is temporarily at capacity.","headers":{"Retry-After":%q}}}`,
+				safeRetryAfterHeader(delay).Get("Retry-After")),
+			HTTPStatus: http.StatusServiceUnavailable,
+			Retryable:  true,
+		}, &delay)
+	}
+	wait := jitteredCooldownWait(delay, remaining)
+	entry.WithField("wait", wait.String()).Info("Waiting for Codex model capacity")
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
 }
 
 type codexCapacityRejection struct{ error }

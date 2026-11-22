@@ -8,10 +8,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -1160,6 +1163,69 @@ func TestResponsesHandlerSendKeepAliveBeforeFT(t *testing.T) {
 		defer stop()
 		if ch != nil {
 			t.Fatal("expected nil pre-FT keepalive channel when send-keepalive-before-ft is false")
+		}
+	})
+}
+
+type codexLongCooldownResponsesExecutor struct {
+	preFTKeepAliveResponsesExecutor
+	attempts int
+}
+
+func (*codexLongCooldownResponsesExecutor) Identifier() string { return "codex" }
+
+func (e *codexLongCooldownResponsesExecutor) ExecuteStream(ctx context.Context, _ *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	e.attempts++
+	coreexecutor.MarkUpstreamAttempt(ctx)
+	delay := "301"
+	if e.attempts == 1 {
+		delay = "2"
+	}
+	logging.SetResponseHeaders(ctx, http.Header{"Retry-After": {delay}})
+	return nil, preFTStatusError{
+		status: http.StatusServiceUnavailable,
+		msg:    `{"error":{"code":"server_is_overloaded","message":"At capacity"}}`,
+	}
+}
+
+func TestCodexResponsesCapacityCooldownPreservesRetryAfterSSEKeepAlive(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	synctest.Test(t, func(t *testing.T) {
+		const model = "codex-long-cooldown-responses"
+		executor := &codexLongCooldownResponsesExecutor{}
+		manager := coreauth.NewManager(nil, nil, nil)
+		manager.SetConfig(&config.Config{Codex: config.CodexConfig{WaitForModelCapacity: true}})
+		manager.RegisterExecutor(executor)
+		auth := &coreauth.Auth{ID: model, Provider: "codex", Status: coreauth.StatusActive}
+		registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+		if _, err := manager.Register(context.Background(), auth); err != nil {
+			t.Fatal(err)
+		}
+
+		base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{
+			Streaming: sdkconfig.StreamingConfig{KeepAliveSeconds: 1, SendKeepAliveBeforeFT: true},
+		}, manager)
+		router := gin.New()
+		router.POST("/v1/responses", NewOpenAIResponsesAPIHandler(base).Responses)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses",
+			strings.NewReader(`{"model":"`+model+`","input":"test","stream":true}`))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("User-Agent", "codex_cli_rs/0.171.0")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+
+		body := response.Body.String()
+		if response.Code != http.StatusOK || !strings.Contains(body, ": keep-alive") ||
+			!strings.Contains(body, "event: response.failed") ||
+			!strings.Contains(body, `"code":"server_is_overloaded"`) ||
+			!strings.Contains(body, `"Retry-After":"301"`) {
+			t.Fatalf("expected an SSE overload with retry timing, got HTTP %d: %s", response.Code, body)
+		}
+		if executor.attempts != 2 || ctx.Err() != nil {
+			t.Fatalf("expected two attempts and a response before Codex's idle deadline: attempts=%d, context=%v", executor.attempts, ctx.Err())
 		}
 	})
 }

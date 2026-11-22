@@ -152,7 +152,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
 		if wait, ok := m.codexCapacityRetryDelay(capacityWait, ctx, retryModel, opts, errExec); ok {
-			if errWait := waitForCodexCapacity(ctx, wait); errWait != nil {
+			if errWait := capacityWait.wait(ctx, retryModel, wait); errWait != nil {
 				return cliproxyexecutor.Response{}, errWait
 			}
 			attempt = 0
@@ -308,7 +308,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			return nil, unwrapExecutionBoundaryError(errStream)
 		}
 		if wait, ok := m.codexCapacityRetryDelay(capacityWait, ctx, retryModel, opts, errStream); ok {
-			if errWait := waitForCodexCapacity(ctx, wait); errWait != nil {
+			if errWait := capacityWait.wait(ctx, retryModel, wait); errWait != nil {
 				return nil, errWait
 			}
 			attempt = 0

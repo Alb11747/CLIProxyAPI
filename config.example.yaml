@@ -366,9 +366,10 @@ client:
 upstream:
   codex:
     # Keep a generation routed solely to local Codex pending during a confirmed capacity rejection.
-    # Retries the same upstream model before the first response payload until it recovers
-    # or the request is canceled. Enable stream-bootstrap-buffering to catch rejections
-    # that arrive after the upstream sends a handshake. Default: false.
+    # Retries the same upstream model before the first response payload. If the cooldown
+    # exceeds the proxy's 20-second budget, clients receive a retryable overload response.
+    # Enable stream-bootstrap-buffering to catch rejections after the upstream handshake.
+    # Default: false.
     wait-for-model-capacity: false
     # Experimental full-duplex Codex Responses WebSocket steering (default: false).
     # Keeps one upstream account/model per socket; accepted input is never replayed.
