@@ -263,6 +263,12 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 		suspendReason = cooldownReason(auth.StatusMessage, auth.Quota, auth.LastError)
 	}
 
+	// Disabling an account or model overrides any older, temporary failure
+	// that would otherwise keep it visible in the catalog.
+	if auth.Disabled || auth.Status == StatusDisabled || (state != nil && state.Status == StatusDisabled) {
+		suspendReason = "disabled"
+	}
+
 	return registry.ClientModelProjection{
 		ModelID:       targetModel,
 		Suspended:     isSuspended,

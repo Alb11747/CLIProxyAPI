@@ -1493,6 +1493,12 @@ func isQuotaSuspension(reason string) bool {
 	return strings.EqualFold(reason, "quota") || strings.EqualFold(reason, "credential_quota")
 }
 
+// A short-lived upstream failure changes scheduling eligibility, not whether
+// the credential registers this model. Ignore it only when building catalogs.
+func isTransientCatalogSuspension(reason string) bool {
+	return reason == "transient_rate_limit" || reason == "transient_error"
+}
+
 func modelRegistrationAvailability(registration *ModelRegistration, now time.Time) (bool, time.Time) {
 	if registration == nil {
 		return false, time.Time{}
@@ -1519,6 +1525,9 @@ func modelRegistrationAvailability(registration *ModelRegistration, now time.Tim
 	quotaAndSuspended := 0
 	if registration.SuspendedClients != nil {
 		for clientID, reason := range registration.SuspendedClients {
+			if isTransientCatalogSuspension(reason) {
+				continue
+			}
 			if quotaTime := registration.QuotaExceededClients[clientID]; quotaTime != nil && now.Before(quotaTime.Add(modelQuotaExceededWindow)) {
 				quotaAndSuspended++
 			}
@@ -1714,6 +1723,9 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 						continue
 					}
 					if p, okProvider := r.clientProviders[clientID]; !okProvider || p != provider {
+						continue
+					}
+					if isTransientCatalogSuspension(reason) {
 						continue
 					}
 					if quotaTime := registration.QuotaExceededClients[clientID]; quotaTime != nil && now.Before(quotaTime.Add(modelQuotaExceededWindow)) {
