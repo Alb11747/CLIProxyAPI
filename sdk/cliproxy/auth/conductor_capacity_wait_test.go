@@ -12,6 +12,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const capacityWaitTestModel = "gpt-5.6-terra"
@@ -117,6 +118,54 @@ func TestCodexCapacityWaitRecoversBeyondOrdinaryBudget(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestCodexCapacityWaitKeepsRouterStallPinVisible(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, authIDs := newCodexCapacityWaitTestManager(t, true, 2)
+		pinnedID := authIDs[0]
+		m.SetPluginScheduler(&fakePluginScheduler{
+			acrossPriorities: true,
+			pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+				for _, candidate := range req.Candidates {
+					if candidate.ID == pinnedID {
+						return pluginapi.SchedulerPickResponse{Handled: true, AuthID: pinnedID}, true, nil
+					}
+				}
+				// The router cannot reconsider an omitted credential during this pick.
+				time.Sleep(570 * time.Second)
+				return pluginapi.SchedulerPickResponse{Handled: true, Reject: true, RejectCode: "auth_unavailable"}, true, nil
+			},
+		})
+		var attempts []time.Time
+		m.RegisterExecutor(&customStreamMockExecutor{
+			identifier: "codex",
+			streamFn: func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+				if auth.ID != pinnedID || req.Model != capacityWaitTestModel {
+					t.Fatalf("stall pin used auth %q, model %q", auth.ID, req.Model)
+				}
+				attempts = append(attempts, time.Now())
+				cliproxyexecutor.MarkUpstreamAttempt(ctx)
+				if len(attempts) == 1 {
+					logging.SetResponseHeaders(ctx, http.Header{"Retry-After": {"1"}})
+					return nil, overloadStatusError()
+				}
+				return successStreamResult(), nil
+			},
+		})
+		result, err := m.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: capacityWaitTestModel}, cliproxyexecutor.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for chunk := range result.Chunks {
+			if chunk.Err != nil {
+				t.Fatal(chunk.Err)
+			}
+		}
+		if len(attempts) != 2 || attempts[1].Sub(attempts[0]) < time.Second || attempts[1].Sub(attempts[0]) > codexCapacityWaitBudget {
+			t.Fatalf("want two attempts on the pin with a bounded capacity wait, got %v", attempts)
+		}
+	})
 }
 
 func TestCodexCapacityWaitUsesReadyCredentialBeforeRetryAfter(t *testing.T) {

@@ -29,6 +29,7 @@ type modelExecutionOptions struct {
 	Path                    string
 	CallerScope             string
 	AllowSpeechModel        bool
+	StartKeepAlive          func() func()
 }
 
 // ProtocolExecutionRequest describes a route-level model execution request with explicit protocols.

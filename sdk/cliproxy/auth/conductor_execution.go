@@ -137,7 +137,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
 
-	ctx, capacityWait := m.withCodexCapacityWait(ctx, normalized)
+	ctx, capacityWait := m.withCodexCapacityWait(ctx, normalized, opts.SourceFormat)
 	var lastErr error
 	var preferredUpstreamErr error
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
@@ -272,7 +272,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
 
-	ctx, capacityWait := m.withCodexCapacityWait(ctx, normalized)
+	ctx, capacityWait := m.withCodexCapacityWait(ctx, normalized, opts.SourceFormat)
 	var lastErr error
 	var preferredUpstreamErr error
 	homeRetryLimit := -1
@@ -718,7 +718,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				action, okAction := matchRequestScopedErrorAction(auth, errExec, m.runtimeConfigSnapshot())
 				applyRequestScopedActionToResult(action, okAction, &result)
 				neutral := isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error)
-				atCapacity := !okAction && !neutral &&
+				atCapacity := !okAction &&
 					capacityWait.record(execCtx, provider, upstreamModel, execReq.Model, errExec, nil, &result)
 				if neutral {
 					m.recordAvailabilityNeutralResult(execCtx, result)

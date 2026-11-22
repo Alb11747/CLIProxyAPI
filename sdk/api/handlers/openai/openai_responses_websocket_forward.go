@@ -416,6 +416,9 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	if coreauth.IsTerminalAuthError(errMsg.Error) {
 		return true
 	}
+	if coreauth.IsCodexCapacityDeferred(errMsg.Error) {
+		return true
+	}
 	if len(coreauth.CodexRateLimitHeaders(errMsg.Error)) > 0 {
 		return true
 	}
@@ -443,6 +446,11 @@ func writeResponsesWebsocketTerminalError(
 	}
 
 	if len(payload) == 0 {
+		if coreauth.IsCodexCapacityDeferred(errMsg.Error) {
+			capacityErr := *errMsg
+			capacityErr.Addon = coreauth.SafeResponseHeaders(errMsg.Error)
+			errMsg = &capacityErr
+		}
 		var errBuild error
 		payload, errBuild = buildResponsesWebsocketErrorPayload(errMsg)
 		if errBuild != nil {

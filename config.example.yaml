@@ -365,7 +365,7 @@ client:
 # Shared upstream behavior applies to OAuth and API-key credentials.
 upstream:
   codex:
-    # Keep a generation routed solely to local Codex pending during a confirmed capacity rejection.
+    # Keep a Responses generation routed solely to local Codex pending during a confirmed capacity rejection.
     # Retries the same upstream model before the first response payload. If the cooldown
     # exceeds the proxy's 20-second budget, clients receive a retryable overload response.
     # Enable stream-bootstrap-buffering to catch rejections after the upstream handshake.

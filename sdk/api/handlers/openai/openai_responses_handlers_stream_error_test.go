@@ -12,14 +12,17 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	upstream "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -1169,39 +1172,102 @@ func TestResponsesHandlerSendKeepAliveBeforeFT(t *testing.T) {
 
 type codexLongCooldownResponsesExecutor struct {
 	preFTKeepAliveResponsesExecutor
-	attempts int
+	firstDelay string
+	attempts   int
 }
 
 func (*codexLongCooldownResponsesExecutor) Identifier() string { return "codex" }
 
-func (e *codexLongCooldownResponsesExecutor) ExecuteStream(ctx context.Context, _ *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+func (e *codexLongCooldownResponsesExecutor) Execute(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
+	return coreexecutor.Response{}, e.rejectAtCapacity(ctx)
+}
+
+func (e *codexLongCooldownResponsesExecutor) ExecuteStream(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	return nil, e.rejectAtCapacity(ctx)
+}
+
+func (e *codexLongCooldownResponsesExecutor) rejectAtCapacity(ctx context.Context) error {
 	e.attempts++
 	coreexecutor.MarkUpstreamAttempt(ctx)
 	delay := "301"
-	if e.attempts == 1 {
-		delay = "2"
+	if e.attempts == 1 && e.firstDelay != "" {
+		delay = e.firstDelay
 	}
 	logging.SetResponseHeaders(ctx, http.Header{"Retry-After": {delay}})
-	return nil, preFTStatusError{
+	return preFTStatusError{
 		status: http.StatusServiceUnavailable,
 		msg:    `{"error":{"code":"server_is_overloaded","message":"At capacity"}}`,
 	}
+}
+
+func TestCodexResponsesNonStreamingCapacityCooldownPreservesHTTPStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, path := range []string{"/v1/responses", "/v1/responses/compact"} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const model = "codex-long-cooldown-nonstream"
+				mock := &codexLongCooldownResponsesExecutor{firstDelay: "2"}
+				manager := registerResponsesCapacityFixture(t, model, mock, nil)
+				base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{NonStreamKeepAliveInterval: 1}, manager)
+				handler := NewOpenAIResponsesAPIHandler(base)
+				router := gin.New()
+				router.POST("/v1/responses", handler.Responses)
+				router.POST("/v1/responses/compact", handler.Compact)
+				response := httptest.NewRecorder()
+				request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"`+model+`","input":"test"}`))
+				router.ServeHTTP(response, request)
+				if mock.attempts != 2 || response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "301" {
+					t.Fatalf("want two attempts then HTTP 503 with Retry-After, got %d attempts, HTTP %d, Retry-After=%q: %s", mock.attempts, response.Code, response.Header().Get("Retry-After"), response.Body)
+				}
+			})
+		})
+	}
+}
+
+func TestCodexResponsesCapacityCooldownUsesUpstreamSSEErrorHint(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const model = "codex-long-cooldown-upstream-sse"
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "event: response.failed\ndata: "+`{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","type":"service_unavailable_error","message":"At capacity","headers":{"Retry-After":"301"}}}}`+"\n\n")
+	}))
+	defer upstreamServer.Close()
+	cfg := &config.Config{Codex: config.CodexConfig{StreamBootstrapBuffering: true}}
+	manager := registerResponsesCapacityFixture(t, model, upstream.NewCodexExecutor(cfg), map[string]string{"base_url": upstreamServer.URL})
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	router := gin.New()
+	router.POST("/v1/responses", NewOpenAIResponsesAPIHandler(base).Responses)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"`+model+`","input":"test","stream":true}`))
+	request.Header.Set("User-Agent", "codex_cli_rs/0.171.0")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "301" {
+		t.Fatalf("want HTTP 503 with the upstream SSE retry hint, got HTTP %d, Retry-After=%q: %s", response.Code, response.Header().Get("Retry-After"), response.Body)
+	}
+}
+
+func registerResponsesCapacityFixture(t *testing.T, model string, executor coreauth.ProviderExecutor, attrs map[string]string) *coreauth.Manager {
+	t.Helper()
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(&config.Config{Codex: config.CodexConfig{WaitForModelCapacity: true}})
+	manager.RegisterExecutor(executor)
+	auth := &coreauth.Auth{ID: model, Provider: "codex", Status: coreauth.StatusActive, Attributes: attrs}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatal(err)
+	}
+	return manager
 }
 
 func TestCodexResponsesCapacityCooldownPreservesRetryAfterSSEKeepAlive(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	synctest.Test(t, func(t *testing.T) {
 		const model = "codex-long-cooldown-responses"
-		executor := &codexLongCooldownResponsesExecutor{}
-		manager := coreauth.NewManager(nil, nil, nil)
-		manager.SetConfig(&config.Config{Codex: config.CodexConfig{WaitForModelCapacity: true}})
-		manager.RegisterExecutor(executor)
-		auth := &coreauth.Auth{ID: model, Provider: "codex", Status: coreauth.StatusActive}
-		registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
-		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
-		if _, err := manager.Register(context.Background(), auth); err != nil {
-			t.Fatal(err)
-		}
+		executor := &codexLongCooldownResponsesExecutor{firstDelay: "2"}
+		manager := registerResponsesCapacityFixture(t, model, executor, nil)
 
 		base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{
 			Streaming: sdkconfig.StreamingConfig{KeepAliveSeconds: 1, SendKeepAliveBeforeFT: true},
@@ -1228,4 +1294,37 @@ func TestCodexResponsesCapacityCooldownPreservesRetryAfterSSEKeepAlive(t *testin
 			t.Fatalf("expected two attempts and a response before Codex's idle deadline: attempts=%d, context=%v", executor.attempts, ctx.Err())
 		}
 	})
+}
+
+func TestCodexResponsesWebsocketCapacityCooldownPreservesRetryAfter(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const model = "codex-long-cooldown-websocket"
+	manager := registerResponsesCapacityFixture(t, model, &codexLongCooldownResponsesExecutor{}, nil)
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	router := gin.New()
+	router.GET("/v1/responses", NewOpenAIResponsesAPIHandler(base).ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	defer server.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses",
+		http.Header{"User-Agent": {"codex_cli_rs/0.171.0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"`+model+`","input":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, frame, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("expected an overload frame before close: %v", err)
+	}
+	payload := gjson.ParseBytes(frame)
+	if payload.Get("type").String() != "error" || payload.Get("status").Int() != http.StatusServiceUnavailable ||
+		payload.Get("error.code").String() != "server_is_overloaded" || payload.Get("headers.Retry-After").String() != "301" {
+		t.Fatalf("expected a retryable overload with a WebSocket Retry-After header, got %s", frame)
+	}
 }

@@ -2354,6 +2354,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		return nil, nil, "", &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
 	pluginScheduler, schedulerAcross := m.snapshotPluginScheduler()
+	capacityWait := codexCapacityWaitFromContext(ctx)
+	var capacityCooldowns map[string]codexCapacityCooldown
+	var capacityCandidates []*Auth
 
 	m.mu.RLock()
 	selector := m.selector
@@ -2374,6 +2377,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	if trackTransientAffinity {
 		affinityCandidates = make([]*Auth, 0, len(m.auths))
 	}
+	now := time.Now()
 	for _, candidate := range m.auths {
 		if candidate == nil || candidate.Disabled {
 			continue
@@ -2400,12 +2404,24 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if trackTransientAffinity {
 			affinityCandidates = append(affinityCandidates, candidate)
 		}
+		if capacityWait != nil && pluginScheduler != nil {
+			if cooldown := m.codexAuthCapacityCooldown(capacityWait, candidate, model, now); cooldown.until.After(now) {
+				// Keep a capacity-only exclusion visible to the plugin so an
+				// otherwise usable stall pin does not hold on a fixed empty list.
+				// Only the host can dispatch, and it checks the deadline below.
+				if capacityCooldowns == nil {
+					capacityCooldowns = make(map[string]codexCapacityCooldown)
+				}
+				capacityCooldowns[candidate.ID] = cooldown
+				capacityCandidates = append(capacityCandidates, candidate.Clone())
+				continue
+			}
+		}
 		if _, used := tried[candidate.ID]; used {
 			continue
 		}
 		candidates = append(candidates, candidate)
 	}
-	now := time.Now()
 	var available, selectorAuths []*Auth
 	var errAvailable error
 	if len(candidates) == 0 {
@@ -2416,12 +2432,25 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(selector, affinityCandidates, model, now)
 	m.mu.RUnlock()
 
-	selected, handled, errPick := m.pickViaPluginScheduler(ctx, pluginScheduler, "mixed", providers, model, opts, tried, available)
+	schedulerCandidates := available
+	if len(capacityCandidates) > 0 {
+		schedulerCandidates = append(append([]*Auth(nil), available...), capacityCandidates...)
+		if !schedulerAcross {
+			schedulerCandidates = highestPriorityAuths(schedulerCandidates)
+		}
+	}
+	selected, handled, errPick := m.pickViaPluginScheduler(ctx, pluginScheduler, "mixed", providers, model, opts, tried, schedulerCandidates)
 	if errPick != nil {
 		m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errPick)
 		return nil, nil, "", errPick
 	}
-	if errAvailable != nil {
+	if selected != nil {
+		if cooldown, cooling := capacityCooldowns[selected.ID]; cooling {
+			clearSchedulerSelectionID(opts.Metadata)
+			return nil, nil, "", &cooldown
+		}
+	}
+	if errAvailable != nil && !handled {
 		m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errAvailable)
 		return nil, nil, "", errAvailable
 	}
