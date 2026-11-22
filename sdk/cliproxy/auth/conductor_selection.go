@@ -2440,10 +2440,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 
 	schedulerCandidates := available
 	if len(capacityCandidates) > 0 {
+		// Keep the ready priority tier intact. Cooling accounts are visible
+		// for strict pins, but cannot hide ready accounts from the router.
 		schedulerCandidates = append(append([]*Auth(nil), available...), capacityCandidates...)
-		if !schedulerAcross {
-			schedulerCandidates = highestPriorityAuths(schedulerCandidates)
-		}
 	}
 	selected, handled, errPick := m.pickViaPluginScheduler(ctx, pluginScheduler, "mixed", providers, model, opts, tried, schedulerCandidates, capacityCooldowns)
 	if errPick != nil {

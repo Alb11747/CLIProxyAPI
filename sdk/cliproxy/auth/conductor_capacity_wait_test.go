@@ -251,15 +251,20 @@ func TestCodexCapacityWaitUsesReadyCredentialBeforeRetryAfter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, ids := newCodexCapacityWaitTestManager(t, true, 2)
 		m.SetPluginScheduler(&fakePluginScheduler{
-			acrossPriorities: true,
 			pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
 				for _, candidate := range req.Candidates {
 					if candidate.ID == ids[0] && candidate.Metadata["codex_capacity_cooling"] != true {
 						return pluginapi.SchedulerPickResponse{Handled: true, AuthID: candidate.ID}, true, nil
 					}
 				}
-				// A spill pin offers only ready candidates to ordinary placement.
-				// With one remaining candidate, the host performs the selection.
+				for _, candidate := range req.Candidates {
+					if candidate.ID == ids[1] {
+						// A pin may need this ready credential even when the
+						// cooling credential had higher priority.
+						return pluginapi.SchedulerPickResponse{Handled: true, AuthID: candidate.ID}, true, nil
+					}
+				}
+				t.Fatalf("router cannot see the ready credential: %+v", req.Candidates)
 				return pluginapi.SchedulerPickResponse{}, false, nil
 			},
 		})
