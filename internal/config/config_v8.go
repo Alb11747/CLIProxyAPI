@@ -92,6 +92,7 @@ func buildV8Paths() []configPath {
 		{"codex.disable-codex-cloaking", "upstream.codex.disable-codex-cloaking"},
 		{"codex.identity-headers", "upstream.codex.identity-headers"},
 		{"codex.client-identity", "upstream.codex.client-identity"},
+		{"codex.wait-for-model-capacity", "upstream.codex.wait-for-model-capacity"},
 		{"codex.stream-bootstrap-buffering", "upstream.codex.stream-bootstrap-buffering"},
 		{"codex.stream-bootstrap-timeout", "upstream.codex.stream-bootstrap-timeout"},
 		{"codex.orphan-delegation-compatibility", "upstream.codex.orphan-delegation-compatibility"},

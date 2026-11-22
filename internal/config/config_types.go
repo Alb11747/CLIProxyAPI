@@ -281,6 +281,8 @@ func (c ResponseCompressionConfig) EffectiveMinBytes() int {
 
 // CodexConfig configures provider-wide Codex request behavior.
 type CodexConfig struct {
+	// WaitForModelCapacity retries confirmed pre-output Codex capacity failures until recovery or cancellation.
+	WaitForModelCapacity bool `yaml:"wait-for-model-capacity" json:"wait-for-model-capacity"`
 	// WebsocketCompression controls upstream and downstream permessage-deflate; unset means enabled.
 	WebsocketCompression *bool `yaml:"websocket-compression,omitempty" json:"websocket-compression,omitempty"`
 	// UpstreamRequestCompression enables zstd request bodies for the ChatGPT Codex backend.

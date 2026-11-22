@@ -365,6 +365,11 @@ client:
 # Shared upstream behavior applies to OAuth and API-key credentials.
 upstream:
   codex:
+    # Keep a generation routed solely to local Codex pending during a confirmed capacity rejection.
+    # Retries the same upstream model before the first response payload until it recovers
+    # or the request is canceled. Enable stream-bootstrap-buffering to catch rejections
+    # that arrive after the upstream sends a handshake. Default: false.
+    wait-for-model-capacity: false
     # Experimental full-duplex Codex Responses WebSocket steering (default: false).
     # Keeps one upstream account/model per socket; accepted input is never replayed.
     response-steering: false
