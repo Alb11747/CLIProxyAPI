@@ -88,6 +88,20 @@ func (w *codexCapacityWait) filterModels(models []string) []string {
 	return nil
 }
 
+func (w *codexCapacityWait) checkDispatchBudget(ctx context.Context, routeModel string) error {
+	if !w.active() || time.Now().Before(w.deadline) {
+		return nil
+	}
+	now := time.Now()
+	var earliest time.Time
+	for _, until := range w.retryAt {
+		if until.After(now) && (earliest.IsZero() || until.Before(earliest)) {
+			earliest = until
+		}
+	}
+	return w.wait(ctx, routeModel, max(earliest.Sub(now), minCodexCapacityRetryDelay))
+}
+
 func (w *codexCapacityWait) wait(ctx context.Context, routeModel string, delay time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err

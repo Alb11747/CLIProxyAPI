@@ -562,6 +562,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	var upstreamErr error
 	capacityWait.excludeCoolingAuths(tried)
 	for {
+		if errBudget := capacityWait.checkDispatchBudget(ctx, routeModel); errBudget != nil {
+			return cliproxyexecutor.Response{}, errBudget
+		}
 		if !capacityWait.active() && maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			if lastErr != nil {
 				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
@@ -667,6 +670,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
 			execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+			if errBudget := capacityWait.checkDispatchBudget(execCtx, routeModel); errBudget != nil {
+				return cliproxyexecutor.Response{}, errBudget
+			}
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()
 			resp, errExec := executor.Execute(execCtx, auth, execReq, execOpts)
@@ -685,6 +691,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					didRefreshOnUnauthorized = true
 					execCtx = newUpstreamAttemptContext(execCtx)
 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+					if errBudget := capacityWait.checkDispatchBudget(execCtx, routeModel); errBudget != nil {
+						return cliproxyexecutor.Response{}, errBudget
+					}
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
@@ -1032,6 +1041,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	var roundTiming homeRetryRoundTiming
 	capacityWait.excludeCoolingAuths(tried)
 	for {
+		if errBudget := capacityWait.checkDispatchBudget(ctx, routeModel); errBudget != nil {
+			return nil, errBudget
+		}
 		allowSameAuthRetry := homeMode && homeSameAuthRetryPending && lastHomeAuthID != "" && homeSameAuthRetries[lastHomeAuthID] == 0
 		if !capacityWait.active() && maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials && !allowSameAuthRetry {
 			if lastErr != nil {

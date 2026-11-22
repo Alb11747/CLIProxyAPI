@@ -11,6 +11,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -124,11 +125,17 @@ func TestCodexCapacityWaitKeepsRouterStallPinVisible(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, authIDs := newCodexCapacityWaitTestManager(t, true, 2)
 		pinnedID := authIDs[0]
+		var attempts []time.Time
 		m.SetPluginScheduler(&fakePluginScheduler{
 			acrossPriorities: true,
 			pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
 				for _, candidate := range req.Candidates {
 					if candidate.ID == pinnedID {
+						cooling, _ := candidate.Metadata["codex_capacity_cooling"].(bool)
+						wantCooling := len(attempts) == 1 && time.Now().Before(attempts[0].Add(time.Second))
+						if cooling != wantCooling {
+							t.Fatalf("candidate capacity marker = %v, want %v", cooling, wantCooling)
+						}
 						return pluginapi.SchedulerPickResponse{Handled: true, AuthID: pinnedID}, true, nil
 					}
 				}
@@ -137,7 +144,6 @@ func TestCodexCapacityWaitKeepsRouterStallPinVisible(t *testing.T) {
 				return pluginapi.SchedulerPickResponse{Handled: true, Reject: true, RejectCode: "auth_unavailable"}, true, nil
 			},
 		})
-		var attempts []time.Time
 		m.RegisterExecutor(&customStreamMockExecutor{
 			identifier: "codex",
 			streamFn: func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
@@ -168,9 +174,95 @@ func TestCodexCapacityWaitKeepsRouterStallPinVisible(t *testing.T) {
 	})
 }
 
+func TestCodexCapacityWaitDoesNotDispatchFallbackAfterBudget(t *testing.T) {
+	for _, streamed := range []bool{false, true} {
+		name := "nonstreaming"
+		if streamed {
+			name = "streaming"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, ids := newCodexCapacityWaitTestManager(t, true, 2)
+				var attempts []string
+				attempt := func(ctx context.Context, auth *Auth) error {
+					attempts = append(attempts, auth.ID)
+					cliproxyexecutor.MarkUpstreamAttempt(ctx)
+					if auth.ID != ids[0] {
+						return nil
+					}
+					// Let the initial upstream attempt finish normally even
+					// when its response arrives after the retry budget.
+					time.Sleep(codexCapacityWaitBudget + time.Second)
+					logging.SetResponseHeaders(ctx, http.Header{"Retry-After": {"301"}})
+					return overloadStatusError()
+				}
+				m.RegisterExecutor(&codexCapacityWaitTestExecutor{
+					customStreamMockExecutor: customStreamMockExecutor{
+						identifier: "codex",
+						streamFn: func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+							if err := attempt(ctx, auth); err != nil {
+								return nil, err
+							}
+							return successStreamResult(), nil
+						},
+					},
+					executeFn: func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request) (cliproxyexecutor.Response, error) {
+						return cliproxyexecutor.Response{Payload: []byte("{}")}, attempt(ctx, auth)
+					},
+				})
+				ctx := context.Background()
+				req := cliproxyexecutor.Request{Model: capacityWaitTestModel}
+				var err error
+				if streamed {
+					_, err = m.ExecuteStream(ctx, []string{"codex"}, req, cliproxyexecutor.Options{})
+				} else {
+					_, err = m.Execute(ctx, []string{"codex"}, req, cliproxyexecutor.Options{})
+				}
+				if len(attempts) != 1 || !IsCodexCapacityDeferred(err) || SafeResponseHeaders(err).Get("Retry-After") != "301" {
+					t.Fatalf("expected one completed attempt and a typed 301s handback, got attempts=%v, error=%v", attempts, err)
+				}
+			})
+		})
+	}
+}
+
+func TestCatalogKeepsOnlyConfirmedCodexCapacitySuspension(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	now := time.Now()
+	for _, tc := range []struct {
+		provider string
+		message  string
+		want     string
+	}{
+		{"codex", `{"error":{"code":"server_is_overloaded"}}`, registry.SuspendReasonCodexCapacity},
+		{"codex", "upstream network unavailable", "transient_error"},
+		{"claude", `{"error":{"code":"server_is_overloaded"}}`, "transient_error"},
+	} {
+		auth := &Auth{Provider: tc.provider, ModelStates: map[string]*ModelState{
+			capacityWaitTestModel: {Unavailable: true, StatusMessage: "transient_error", NextRetryAfter: now.Add(time.Minute), LastError: &Error{HTTPStatus: 503, Message: tc.message}},
+		}}
+		if projection := manager.clientModelProjectionForAuth(auth, capacityWaitTestModel, now); !projection.Suspended || projection.SuspendReason != tc.want {
+			t.Fatalf("%s %q projected as %#v, want %q", tc.provider, tc.message, projection, tc.want)
+		}
+	}
+}
+
 func TestCodexCapacityWaitUsesReadyCredentialBeforeRetryAfter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, ids := newCodexCapacityWaitTestManager(t, true, 2)
+		m.SetPluginScheduler(&fakePluginScheduler{
+			acrossPriorities: true,
+			pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+				for _, candidate := range req.Candidates {
+					if candidate.ID == ids[0] && candidate.Metadata["codex_capacity_cooling"] != true {
+						return pluginapi.SchedulerPickResponse{Handled: true, AuthID: candidate.ID}, true, nil
+					}
+				}
+				// A spill pin offers only ready candidates to ordinary placement.
+				// With one remaining candidate, the host performs the selection.
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			},
+		})
 		var order []string
 		m.RegisterExecutor(&customStreamMockExecutor{
 			identifier: "codex",

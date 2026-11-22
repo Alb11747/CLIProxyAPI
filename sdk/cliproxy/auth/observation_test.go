@@ -33,7 +33,7 @@ func TestPluginSchedulerObservesAffinityWithoutChangingCache(t *testing.T) {
 	m.SetPluginScheduler(scheduler)
 	ctx := cliproxyexecutor.NextSelectionAttempt(cliproxyexecutor.WithRequestExecutionID(context.Background(), "lifecycle"))
 	metadata := map[string]any{cliproxyexecutor.CanonicalSessionIDMetadataKey: "session:observed"}
-	_, handled, err := m.pickViaPluginScheduler(ctx, scheduler, "gemini", nil, "model", cliproxyexecutor.Options{Metadata: metadata}, nil, []*Auth{auth})
+	_, handled, err := m.pickViaPluginScheduler(ctx, scheduler, "gemini", nil, "model", cliproxyexecutor.Options{Metadata: metadata}, nil, []*Auth{auth}, nil)
 	if err != nil || handled {
 		t.Fatalf("observe-only scheduler = %v %v", handled, err)
 	}

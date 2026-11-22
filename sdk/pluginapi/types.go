@@ -626,7 +626,9 @@ type SchedulerAuthCandidate struct {
 	Status string
 	// Attributes contains immutable routing and provider attributes.
 	Attributes map[string]string
-	// Metadata contains mutable host-managed auth metadata.
+	// Metadata contains mutable host-managed auth metadata. A true
+	// codex_capacity_cooling marks a candidate the host can retry once the
+	// model returns. Use it only to evaluate strict account bindings.
 	Metadata map[string]any
 }
 

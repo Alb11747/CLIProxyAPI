@@ -56,7 +56,7 @@ func TestEmptyPoolPluginCannotDelegateAroundCooldown(t *testing.T) {
 	scheduler := &fakePluginScheduler{handled: true, resp: pluginapi.SchedulerPickResponse{
 		Handled: true, AuthID: "unavailable-account", DelegateBuiltin: pluginapi.SchedulerBuiltinRoundRobin,
 	}}
-	picked, handled, err := manager.pickViaPluginScheduler(context.Background(), scheduler, "claude", []string{"claude"}, "", cliproxyexecutor.Options{}, nil, nil)
+	picked, handled, err := manager.pickViaPluginScheduler(context.Background(), scheduler, "claude", []string{"claude"}, "", cliproxyexecutor.Options{}, nil, nil, nil)
 	if picked != nil || handled || err != nil || scheduler.calls != 1 {
 		t.Fatalf("empty-pool selection = %v, %v, %v; calls = %d", picked, handled, err, scheduler.calls)
 	}

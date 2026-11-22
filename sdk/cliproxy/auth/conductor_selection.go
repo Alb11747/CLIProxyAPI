@@ -1047,7 +1047,7 @@ func clearSchedulerSelectionID(meta map[string]any) {
 	delete(meta, cliproxyexecutor.SelectionIDMetadataKey)
 }
 
-func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginScheduler, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth) (*Auth, bool, error) {
+func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginScheduler, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth, capacityCooldowns map[string]codexCapacityCooldown) (*Auth, bool, error) {
 	if scheduler == nil {
 		clearSchedulerSelectionID(opts.Metadata)
 		return nil, false, nil
@@ -1079,6 +1079,12 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		Stream:     opts.Stream,
 		Options:    schedulerOptions(opts),
 		Candidates: schedulerAuthCandidates(candidates),
+	}
+	for i := range req.Candidates {
+		candidate := &req.Candidates[i]
+		if _, cooling := capacityCooldowns[candidate.ID]; cooling {
+			candidate.Metadata = map[string]any{"codex_capacity_cooling": true}
+		}
 	}
 	// Use the already-enriched canonical identity. Do not run the selector or
 	// prompt-prefix matcher to discover an identity just for observation.
@@ -2066,7 +2072,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(selector, affinityCandidates, model, now)
 	m.mu.RUnlock()
 
-	selected, handled, errPick := m.pickViaPluginScheduler(ctx, pluginScheduler, provider, []string{provider}, model, opts, tried, available)
+	selected, handled, errPick := m.pickViaPluginScheduler(ctx, pluginScheduler, provider, []string{provider}, model, opts, tried, available, nil)
 	if errPick != nil {
 		m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, tried, errPick)
 		return nil, nil, errPick
@@ -2439,7 +2445,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			schedulerCandidates = highestPriorityAuths(schedulerCandidates)
 		}
 	}
-	selected, handled, errPick := m.pickViaPluginScheduler(ctx, pluginScheduler, "mixed", providers, model, opts, tried, schedulerCandidates)
+	selected, handled, errPick := m.pickViaPluginScheduler(ctx, pluginScheduler, "mixed", providers, model, opts, tried, schedulerCandidates, capacityCooldowns)
 	if errPick != nil {
 		m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errPick)
 		return nil, nil, "", errPick
