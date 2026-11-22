@@ -1047,7 +1047,7 @@ func clearSchedulerSelectionID(meta map[string]any) {
 	delete(meta, cliproxyexecutor.SelectionIDMetadataKey)
 }
 
-func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginScheduler, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth, capacityCooldowns map[string]codexCapacityCooldown) (*Auth, bool, error) {
+func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginScheduler, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth, capacityCooldowns map[string]capacityCooldown) (*Auth, bool, error) {
 	if scheduler == nil {
 		clearSchedulerSelectionID(opts.Metadata)
 		return nil, false, nil
@@ -1080,12 +1080,24 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		Options:    schedulerOptions(opts),
 		Candidates: schedulerAuthCandidates(candidates),
 	}
+	delete(req.Options.Metadata, "claude_capacity_retry")
+	wait := capacityWaitFromContext(ctx)
+	if wait.active() && wait.provider == "claude" {
+		if req.Options.Metadata == nil {
+			req.Options.Metadata = make(map[string]any)
+		}
+		req.Options.Metadata["claude_capacity_retry"] = true
+	}
 	for i := range req.Candidates {
 		candidate := &req.Candidates[i]
 		if cooldown, cooling := capacityCooldowns[candidate.ID]; cooling {
+			prefix := "codex"
+			if candidate.Provider == "claude" {
+				prefix = "claude"
+			}
 			candidate.Metadata = map[string]any{
-				"codex_capacity_cooling":  true,
-				"codex_capacity_retry_at": cooldown.until.UTC().Format(time.RFC3339Nano),
+				prefix + "_capacity_cooling":  true,
+				prefix + "_capacity_retry_at": cooldown.until.UTC().Format(time.RFC3339Nano),
 			}
 		}
 	}
@@ -1102,7 +1114,19 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 	if boundAuth != nil {
 		req.HostAffinityAuthID = boundAuth.ID
 	}
+	var claudePickStart time.Time
+	if wait != nil && wait.provider == "claude" {
+		claudePickStart = time.Now()
+		if state, _ := ctx.Value(claudeKeepAliveKey{}).(*claudeKeepAlive); state != nil {
+			state.schedulerSince.Store(&claudePickStart)
+			defer state.schedulerSince.Store(nil)
+		}
+	}
 	resp, handled, errPick := scheduler.PickAuth(ctx, req)
+	if !claudePickStart.IsZero() {
+		// A genuine quota hold belongs to the router and has its own budget.
+		wait.deadline = wait.deadline.Add(time.Since(claudePickStart))
+	}
 	if errPick != nil {
 		return nil, true, errPick
 	}
@@ -2363,8 +2387,8 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		return nil, nil, "", &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
 	pluginScheduler, schedulerAcross := m.snapshotPluginScheduler()
-	capacityWait := codexCapacityWaitFromContext(ctx)
-	var capacityCooldowns map[string]codexCapacityCooldown
+	capacityWait := capacityWaitFromContext(ctx)
+	var capacityCooldowns map[string]capacityCooldown
 	var capacityCandidates []*Auth
 
 	m.mu.RLock()
@@ -2413,13 +2437,16 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if trackTransientAffinity {
 			affinityCandidates = append(affinityCandidates, candidate)
 		}
+		if !capacityWait.matchesClaudeCandidate(m, candidate, model) {
+			continue
+		}
 		if capacityWait != nil && pluginScheduler != nil {
-			if cooldown := m.codexAuthCapacityCooldown(capacityWait, candidate, model, now); cooldown.until.After(now) {
+			if cooldown := m.authCapacityCooldown(capacityWait, candidate, model, now); cooldown.until.After(now) {
 				// Keep a capacity-only exclusion visible to the plugin so an
 				// otherwise usable stall pin does not hold on a fixed empty list.
 				// Only the host can dispatch, and it checks the deadline below.
 				if capacityCooldowns == nil {
-					capacityCooldowns = make(map[string]codexCapacityCooldown)
+					capacityCooldowns = make(map[string]capacityCooldown)
 				}
 				capacityCooldowns[candidate.ID] = cooldown
 				capacityCandidates = append(capacityCandidates, candidate.Clone())
@@ -2503,7 +2530,8 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = "mixed"
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 
-	if m.hasPluginScheduler() || !m.useSchedulerFastPath(providers...) {
+	wait := capacityWaitFromContext(ctx)
+	if m.hasPluginScheduler() || !m.useSchedulerFastPath(providers...) || (wait.active() && wait.provider == "claude") {
 		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 	}
 

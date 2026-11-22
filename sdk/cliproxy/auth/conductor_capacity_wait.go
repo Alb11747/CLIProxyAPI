@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -18,16 +20,59 @@ import (
 )
 
 const minCodexCapacityRetryDelay = time.Second
+const minClaudeCapacityRetryDelay = time.Second
 
 // Codex 0.171.0 waits five minutes for a stream event by default. T3 gives
 // turn/start two minutes to acknowledge. Leave room for connection and upstream
 // work by handing longer cooldowns back to the client before either deadline.
 const codexCapacityWaitBudget = 20 * time.Second
+const claudeCapacityWaitBudget = 20 * time.Second
 
-type codexCapacityWaitKey struct{}
+type capacityWaitKey struct{}
+type claudeKeepAliveKey struct{}
+
+type claudeKeepAlive struct {
+	// Until routing is resolved, preserve the response status in case this
+	// is a local Claude generation. Scheduler holds can need keepalives.
+	allowOrdinary  atomic.Bool
+	schedulerSince atomic.Pointer[time.Time]
+}
+
+// ClaudeCapacityEnabled reports whether local Claude overload retries are opted in.
+func (m *Manager) ClaudeCapacityEnabled() bool {
+	if m == nil || m.HomeEnabled() {
+		return false
+	}
+	cfg := m.runtimeConfigSnapshot()
+	return cfg != nil && cfg.Claude.WaitForModelCapacity
+}
+
+// WithClaudeCapacityKeepAlive tracks the phase visible to the HTTP handler.
+func WithClaudeCapacityKeepAlive(ctx context.Context) context.Context {
+	return context.WithValue(ctx, claudeKeepAliveKey{}, new(claudeKeepAlive))
+}
+
+// AllowOrdinaryClaudeKeepAlive resolves the route outside local Claude retries.
+func AllowOrdinaryClaudeKeepAlive(ctx context.Context) {
+	if state, _ := ctx.Value(claudeKeepAliveKey{}).(*claudeKeepAlive); state != nil {
+		state.allowOrdinary.Store(true)
+	}
+}
+
+// AllowClaudeCapacityKeepAlive permits the ordinary keepalive for other routes
+// and the long-hold keepalive for local Claude scheduling.
+func AllowClaudeCapacityKeepAlive(ctx context.Context) bool {
+	state, _ := ctx.Value(claudeKeepAliveKey{}).(*claudeKeepAlive)
+	if state == nil || state.allowOrdinary.Load() {
+		return true
+	}
+	since := state.schedulerSince.Load()
+	return since != nil && time.Since(*since) >= claudeCapacityWaitBudget
+}
 
 // Only the synchronous pre-output path updates this request's retry state.
-type codexCapacityWait struct {
+type capacityWait struct {
+	provider     string
 	waiting      bool
 	model        string
 	requestModel string
@@ -48,35 +93,46 @@ func (m *Manager) WaitsForCodexCapacity(providers []string, format sdktranslator
 	return cfg != nil && cfg.Codex.WaitForModelCapacity && !m.HomeEnabled()
 }
 
-func (m *Manager) withCodexCapacityWait(ctx context.Context, providers []string, format sdktranslator.Format) (context.Context, *codexCapacityWait) {
-	if !m.WaitsForCodexCapacity(providers, format) {
+func (m *Manager) withCapacityWait(ctx context.Context, providers []string, format sdktranslator.Format) (context.Context, *capacityWait) {
+	var provider string
+	budget := codexCapacityWaitBudget
+	if m.WaitsForCodexCapacity(providers, format) {
+		provider = "codex"
+	} else if len(providers) == 1 && providers[0] == "claude" && format == sdktranslator.FormatClaude && m.ClaudeCapacityEnabled() {
+		provider = "claude"
+		budget = claudeCapacityWaitBudget
+	}
+	if provider != "claude" {
+		AllowOrdinaryClaudeKeepAlive(ctx)
+	}
+	if provider == "" {
 		return ctx, nil
 	}
-	wait := &codexCapacityWait{retryAt: make(map[string]time.Time), deadline: time.Now().Add(codexCapacityWaitBudget)}
-	return context.WithValue(ctx, codexCapacityWaitKey{}, wait), wait
+	wait := &capacityWait{provider: provider, retryAt: make(map[string]time.Time), deadline: time.Now().Add(budget)}
+	return context.WithValue(ctx, capacityWaitKey{}, wait), wait
 }
 
-func codexCapacityWaitFromContext(ctx context.Context) *codexCapacityWait {
+func capacityWaitFromContext(ctx context.Context) *capacityWait {
 	if ctx == nil {
 		return nil
 	}
-	wait, _ := ctx.Value(codexCapacityWaitKey{}).(*codexCapacityWait)
+	wait, _ := ctx.Value(capacityWaitKey{}).(*capacityWait)
 	return wait
 }
 
-func (w *codexCapacityWait) active() bool {
+func (w *capacityWait) active() bool {
 	return w != nil && w.waiting
 }
 
-func (w *codexCapacityWait) matchesModel(model string) bool {
+func (w *capacityWait) matchesModel(model string) bool {
 	return w == nil || w.model == "" || w.model == model
 }
 
-func (w *codexCapacityWait) matchesRequestModel(model string) bool {
+func (w *capacityWait) matchesRequestModel(model string) bool {
 	return w == nil || w.requestModel == "" || w.requestModel == model
 }
 
-func (w *codexCapacityWait) filterModels(models []string) []string {
+func (w *capacityWait) filterModels(models []string) []string {
 	if w == nil || w.model == "" {
 		return models
 	}
@@ -88,7 +144,7 @@ func (w *codexCapacityWait) filterModels(models []string) []string {
 	return nil
 }
 
-func (w *codexCapacityWait) checkDispatchBudget(ctx context.Context, routeModel string) error {
+func (w *capacityWait) checkDispatchBudget(ctx context.Context, routeModel string) error {
 	if !w.active() || time.Now().Before(w.deadline) {
 		return nil
 	}
@@ -102,7 +158,7 @@ func (w *codexCapacityWait) checkDispatchBudget(ctx context.Context, routeModel 
 	return w.wait(ctx, routeModel, max(earliest.Sub(now), minCodexCapacityRetryDelay))
 }
 
-func (w *codexCapacityWait) wait(ctx context.Context, routeModel string, delay time.Duration) error {
+func (w *capacityWait) wait(ctx context.Context, routeModel string, delay time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -113,7 +169,16 @@ func (w *codexCapacityWait) wait(ctx context.Context, routeModel string, delay t
 	}
 	entry := logEntryWithRequestID(ctx).WithField("model", model).WithField("attempt", w.attempt)
 	remaining := time.Until(w.deadline)
-	if delay > remaining {
+	if w.provider == "claude" {
+		if delay > remaining {
+			entry.WithField("retry_after", delay.String()).Info("Claude model capacity wait deferred to client")
+			return withTrustedRetryAfter(&Error{
+				Message:    `{"type":"error","error":{"type":"overloaded_error","message":"The requested Claude model is temporarily at capacity."}}`,
+				HTTPStatus: 529,
+				Retryable:  true,
+			}, &delay)
+		}
+	} else if delay > remaining {
 		entry.WithField("retry_after", delay.String()).Info("Codex model capacity wait deferred to client")
 		hint := safeRetryAfterHeader(delay)
 		return withTrustedRetryAfter(&codexCapacityDeferredError{cause: &Error{
@@ -125,8 +190,13 @@ func (w *codexCapacityWait) wait(ctx context.Context, routeModel string, delay t
 			Retryable:  true,
 		}}, &delay)
 	}
-	wait := jitteredCooldownWait(delay, remaining)
-	entry.WithField("wait", wait.String()).Info("Waiting for Codex model capacity")
+	wait := delay
+	if w.provider == "codex" {
+		wait = jitteredCooldownWait(delay, remaining)
+		entry.WithField("wait", wait.String()).Info("Waiting for Codex model capacity")
+	} else {
+		entry.WithField("wait", wait.String()).Info("Waiting for Claude model capacity")
+	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
@@ -150,50 +220,56 @@ func IsCodexCapacityDeferred(err error) bool {
 	return errors.As(err, &deferred)
 }
 
-type codexCapacityRejection struct{ error }
+type capacityRejection struct{ error }
 
-func (e *codexCapacityRejection) Unwrap() error { return e.error }
+func (e *capacityRejection) Unwrap() error { return e.error }
 
-type codexCapacityCooldown struct {
+type capacityCooldown struct {
 	until time.Time
 	model string
 }
 
-func (*codexCapacityCooldown) Error() string { return "scheduled Codex credential is at capacity" }
+func (*capacityCooldown) Error() string { return "scheduled credential is at model capacity" }
 
-func (w *codexCapacityWait) record(ctx context.Context, provider, model, requestModel string, err error, headers http.Header, result *Result) bool {
-	if w == nil || provider != "codex" || !hasUpstreamExecutionAttempt(err) ||
-		isRequestTerminatedError(err) || result.CredentialScope || !isCodexCapacityFailure(result.Error) {
+func (w *capacityWait) record(ctx context.Context, provider, model, requestModel string, err error, headers http.Header, result *Result) bool {
+	if w == nil || provider != w.provider || !hasUpstreamExecutionAttempt(err) ||
+		isRequestTerminatedError(err) || result.CredentialScope || !isCapacityFailure(provider, result.Error) {
 		return false
 	}
 	w.waiting = true
 	w.model = model
 	w.requestModel = requestModel
 	if result.RetryAfter == nil {
-		// HTTP 503 and buffered HTTP 200 rejections may only expose the hint
+		// HTTP and buffered SSE rejections may only expose the hint
 		// in the wire headers. The holder is isolated to this attempt.
 		if headers == nil {
 			headers = logging.GetResponseHeaders(ctx)
 		}
 		var errorHeaders interface{ Headers() http.Header }
 		now := time.Now()
-		if errors.As(err, &errorHeaders) {
+		if provider == "codex" && errors.As(err, &errorHeaders) {
 			result.RetryAfter = codexCapacityRetryAfter(errorHeaders.Headers().Get("Retry-After"), now)
 		}
 		if result.RetryAfter == nil {
-			result.RetryAfter = codexCapacityRetryAfter(headers.Get("Retry-After"), now)
+			if provider == "claude" {
+				result.RetryAfter = clienterror.ClaudeOverloadRetryAfter(headers, now)
+			} else {
+				result.RetryAfter = codexCapacityRetryAfter(headers.Get("Retry-After"), now)
+			}
 		}
 	}
 	// A buffered HTTP 200 response.failed can carry the only retry hint in
 	// its error object. Never cut a longer upstream hint short.
-	embedded := gjson.Get(result.Error.Message, "error.headers").Map()
-	for name, value := range embedded {
-		if !strings.EqualFold(name, "Retry-After") {
-			continue
-		}
-		if hint := codexCapacityRetryAfter(value.String(), time.Now()); hint != nil &&
-			(result.RetryAfter == nil || *hint > *result.RetryAfter) {
-			result.RetryAfter = hint
+	if provider == "codex" {
+		embedded := gjson.Get(result.Error.Message, "error.headers").Map()
+		for name, value := range embedded {
+			if !strings.EqualFold(name, "Retry-After") {
+				continue
+			}
+			if hint := codexCapacityRetryAfter(value.String(), time.Now()); hint != nil &&
+				(result.RetryAfter == nil || *hint > *result.RetryAfter) {
+				result.RetryAfter = hint
+			}
 		}
 	}
 	delay := minCodexCapacityRetryDelay
@@ -204,7 +280,7 @@ func (w *codexCapacityWait) record(ctx context.Context, provider, model, request
 	return true
 }
 
-func (w *codexCapacityWait) excludeCoolingAuths(tried map[string]struct{}) {
+func (w *capacityWait) excludeCoolingAuths(tried map[string]struct{}) {
 	if w == nil {
 		return
 	}
@@ -230,6 +306,13 @@ func codexCapacityRetryAfter(raw string, now time.Time) *time.Duration {
 		return &wait
 	}
 	return nil
+}
+
+func isCapacityFailure(provider string, err *Error) bool {
+	if provider == "claude" {
+		return err != nil && clienterror.IsClaudeOverload(err.HTTPStatus, err.Message)
+	}
+	return provider == "codex" && isCodexCapacityFailure(err)
 }
 
 func isCodexCapacityFailure(err *Error) bool {
@@ -267,21 +350,21 @@ func isCodexCapacityFailure(err *Error) bool {
 	return false
 }
 
-func (m *Manager) codexCapacityRetryDelay(w *codexCapacityWait, ctx context.Context, routeModel string, opts cliproxyexecutor.Options, err error) (time.Duration, bool) {
+func (m *Manager) capacityRetryDelay(w *capacityWait, ctx context.Context, routeModel string, opts cliproxyexecutor.Options, err error) (time.Duration, bool) {
 	if w == nil {
 		return 0, false
 	}
-	var cooldown codexCapacityCooldown
+	var cooldown capacityCooldown
 	switch err := err.(type) {
-	case *codexCapacityCooldown:
+	case *capacityCooldown:
 		cooldown = *err
 	case *authUnavailableError, *modelCooldownError:
-		cooldown = m.codexCapacityCooldown(ctx, w, routeModel, opts)
+		cooldown = m.capacityCooldown(ctx, w, routeModel, opts)
 	case *Error:
 		if err.Code != "auth_not_found" {
 			return 0, false
 		}
-		cooldown = m.codexCapacityCooldown(ctx, w, routeModel, opts)
+		cooldown = m.capacityCooldown(ctx, w, routeModel, opts)
 	default:
 		return 0, false
 	}
@@ -293,22 +376,38 @@ func (m *Manager) codexCapacityRetryDelay(w *codexCapacityWait, ctx context.Cont
 	}
 	w.waiting = true
 	w.model = cooldown.model
+	if w.provider == "claude" {
+		return max(0, time.Until(cooldown.until)), true
+	}
 	return max(time.Until(cooldown.until), minCodexCapacityRetryDelay), true
 }
 
-func (m *Manager) codexCapacityCooldown(ctx context.Context, w *codexCapacityWait, routeModel string, opts cliproxyexecutor.Options) codexCapacityCooldown {
+func (w *capacityWait) matchesClaudeCandidate(m *Manager, auth *Auth, routeModel string) bool {
+	if !w.active() || w.provider != "claude" {
+		return true
+	}
+	models, _, _, _ := m.resolveExecutionModels(auth, routeModel, false)
+	for _, model := range models {
+		if w.matchesModel(model) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) capacityCooldown(ctx context.Context, w *capacityWait, routeModel string, opts cliproxyexecutor.Options) capacityCooldown {
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 	reg := registry.GetGlobalRegistry()
 	now := time.Now()
-	var earliest codexCapacityCooldown
+	var earliest capacityCooldown
 	for _, auth := range m.List() {
-		if auth == nil || executorKeyFromAuth(auth) != "codex" ||
+		if auth == nil || executorKeyFromAuth(auth) != w.provider ||
 			(pinnedAuthID != "" && auth.ID != pinnedAuthID) || !eligibility.allows(auth) ||
 			!m.authSupportsRouteModel(reg, auth, routeModel) {
 			continue
 		}
-		cooldown := m.codexAuthCapacityCooldown(w, auth, routeModel, now)
+		cooldown := m.authCapacityCooldown(w, auth, routeModel, now)
 		if !cooldown.until.IsZero() && (earliest.until.IsZero() || cooldown.until.Before(earliest.until)) {
 			earliest = cooldown
 		}
@@ -316,11 +415,11 @@ func (m *Manager) codexCapacityCooldown(ctx context.Context, w *codexCapacityWai
 	return earliest
 }
 
-// codexAuthCapacityCooldown only describes capacity cooldowns. A quota, auth
+// authCapacityCooldown only describes capacity cooldowns. A quota, auth
 // or unrelated model failure always keeps its ordinary admission behavior.
-func (m *Manager) codexAuthCapacityCooldown(w *codexCapacityWait, auth *Auth, routeModel string, now time.Time) codexCapacityCooldown {
+func (m *Manager) authCapacityCooldown(w *capacityWait, auth *Auth, routeModel string, now time.Time) capacityCooldown {
 	models, pooled, _, _ := m.resolveExecutionModels(auth, routeModel, false)
-	var earliest codexCapacityCooldown
+	var earliest capacityCooldown
 	for _, model := range models {
 		if !w.matchesModel(model) {
 			continue
@@ -332,7 +431,7 @@ func (m *Manager) codexAuthCapacityCooldown(w *codexCapacityWait, auth *Auth, ro
 			continue
 		}
 		deadline := w.retryAt[auth.ID]
-		if state != nil && isCodexCapacityFailure(state.LastError) {
+		if state != nil && isCapacityFailure(w.provider, state.LastError) {
 			if next.After(deadline) {
 				deadline = next
 			}
@@ -341,7 +440,7 @@ func (m *Manager) codexAuthCapacityCooldown(w *codexCapacityWait, auth *Auth, ro
 			continue
 		}
 		if !deadline.IsZero() && (earliest.until.IsZero() || deadline.Before(earliest.until)) {
-			earliest = codexCapacityCooldown{until: deadline, model: model}
+			earliest = capacityCooldown{until: deadline, model: model}
 		}
 	}
 	return earliest

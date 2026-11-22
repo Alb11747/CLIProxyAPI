@@ -216,3 +216,15 @@ func TestCodexWaitForModelCapacityUsesUpstreamConfig(t *testing.T) {
 		t.Fatalf("canonical upstream option missing from saved config: %v", node)
 	}
 }
+
+func TestClaudeWaitForModelCapacityUsesUpstreamConfig(t *testing.T) {
+	cfg, err := ParseConfigBytes([]byte("upstream:\n  claude:\n    wait-for-model-capacity: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, runtime := range []*Config{cfg.CloneForRuntime(), cfg.CloneForRuntime().ForAPIKey()} {
+		if !runtime.Claude.WaitForModelCapacity || runtime.Codex.WaitForModelCapacity {
+			t.Fatal("Claude capacity opt-in did not stay scoped to Claude in the runtime config")
+		}
+	}
+}

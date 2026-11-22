@@ -470,6 +470,11 @@ upstream:
     model-level-cooling: false
 
   claude:
+    # Retry native Anthropic overloads on local Claude Messages routes before useful output.
+    # Cooldowns outside the proxy's 20-second retry budget are handed back as overloads.
+    # With the quota router, enable after upgrading to a version that handles Claude capacity markers.
+    wait-for-model-capacity: false
+
     # When true, scope quota cooldowns to the requested model rather than cooling down
     # the entire credential across all sibling models. Default is false.
     model-level-cooling: false

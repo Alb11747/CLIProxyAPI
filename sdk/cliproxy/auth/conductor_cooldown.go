@@ -1083,6 +1083,18 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 						} else {
 							state.NextRetryAfter = now.Add(30 * time.Minute)
 						}
+					} else if executorKeyFromAuth(auth) == "claude" && isCapacityFailure("claude", result.Error) && !result.CredentialScope {
+						// Overload is model-scoped. A genuine quota deadline still wins.
+						delay := minClaudeCapacityRetryDelay
+						if result.RetryAfter != nil {
+							delay = *result.RetryAfter
+						}
+						next := transientRateLimitRetryAfter(now, &delay, disableCooling)
+						if state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) && state.Quota.NextRecoverAt.After(next) {
+							next = state.Quota.NextRecoverAt
+						}
+						state.NextRetryAfter = next
+						state.Unavailable = !next.IsZero()
 					} else if isTransientRateLimitResultError(result.Error) && statusCode == http.StatusTooManyRequests {
 						// Transient per-turn capacity rejection (issue 7017): cool
 						// only the reporting model until the provider retry hint.

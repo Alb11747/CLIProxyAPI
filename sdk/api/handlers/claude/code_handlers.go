@@ -175,7 +175,10 @@ func (h *ClaudeCodeAPIHandler) handleNonStreamingResponse(c *gin.Context, rawJSO
 	c.Header("Content-Type", "application/json")
 	alt := h.GetAlt(c)
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
-	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
+	if h.AuthManager.ClaudeCapacityEnabled() {
+		cliCtx = coreauth.WithClaudeCapacityKeepAlive(cliCtx)
+	}
+	stopKeepAlive := h.StartClaudeNonStreamingKeepAlive(c, cliCtx)
 
 	modelName := gjson.GetBytes(rawJSON, "model").String()
 
@@ -239,6 +242,9 @@ func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON [
 	// Create a cancellable context for the backend client request
 	// This allows proper cleanup and cancellation of ongoing requests
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	if h.AuthManager.ClaudeCapacityEnabled() {
+		cliCtx = coreauth.WithClaudeCapacityKeepAlive(cliCtx)
+	}
 
 	setSSEHeaders := func() {
 		c.Header("Content-Type", "text/event-stream")
@@ -257,6 +263,9 @@ func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON [
 		committed = true
 	}
 	writeKeepAlive := func() bool {
+		if !coreauth.AllowClaudeCapacityKeepAlive(cliCtx) {
+			return true
+		}
 		commitSSE()
 		_, _ = c.Writer.Write([]byte(": keep-alive\n\n"))
 		flusher.Flush()

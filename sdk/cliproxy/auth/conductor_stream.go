@@ -90,11 +90,13 @@ func validateStreamResult(result *cliproxyexecutor.StreamResult, err error) (*cl
 	return result, nil
 }
 
-func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamChunk) ([]cliproxyexecutor.StreamChunk, bool, error) {
+func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamChunk, wait *capacityWait) ([]cliproxyexecutor.StreamChunk, bool, error) {
 	if ch == nil {
 		return nil, true, nil
 	}
 	buffered := make([]cliproxyexecutor.StreamChunk, 0, 1)
+	var preambleBytes int
+	var release <-chan time.Time
 	for {
 		var (
 			chunk cliproxyexecutor.StreamChunk
@@ -109,6 +111,8 @@ func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamC
 				select {
 				case <-ctx.Done():
 					return nil, false, ctx.Err()
+				case <-release:
+					return buffered, false, nil
 				case chunk, ok = <-ch:
 				}
 			}
@@ -123,6 +127,21 @@ func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamC
 		}
 		buffered = append(buffered, chunk)
 		if len(chunk.Payload) > 0 {
+			if wait != nil && wait.provider == "claude" && preambleBytes < 64<<10 {
+				preamble, overload := inspectClaudeCapacityEvent(chunk.Payload)
+				if overload != nil {
+					return nil, false, overload
+				}
+				preambleBytes += len(chunk.Payload)
+				if preamble && preambleBytes < 64<<10 && time.Now().Before(wait.deadline) {
+					if release == nil {
+						timer := time.NewTimer(time.Until(wait.deadline))
+						defer timer.Stop()
+						release = timer.C
+					}
+					continue
+				}
+			}
 			return buffered, false, nil
 		}
 	}
@@ -407,7 +426,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 		return nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
 	}
 	executor = executorForAuth(executor, auth)
-	capacityWait := codexCapacityWaitFromContext(ctx)
+	capacityWait := capacityWaitFromContext(ctx)
 	ctx = contextWithRequestedModelAlias(ctx, opts, routeModel)
 	var lastErr error
 	var upstreamErr error
@@ -511,7 +530,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			errStream = annotateTrustedRetryAfterByHint(errStream)
 			syncPreferredUpstreamError(&upstreamErr, errStream)
 			if atCapacity {
-				return nil, &codexCapacityRejection{errStream}
+				return nil, &capacityRejection{errStream}
 			}
 			if okAction {
 				if isRequestScopedStop(action, okAction) {
@@ -536,7 +555,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			continue
 		}
 
-		buffered, closed, bootstrapErr := readStreamBootstrap(ctx, streamResult.Chunks)
+		buffered, closed, bootstrapErr := readStreamBootstrap(ctx, streamResult.Chunks, capacityWait)
 		bootstrapErr = markUpstreamExecutionAttemptFromContext(ctx, bootstrapErr)
 		if hasUpstreamExecutionAttempt(bootstrapErr) {
 			upstreamErr = newStreamBootstrapError(bootstrapErr, streamResult.Headers)
@@ -572,7 +591,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 						streamResult = &cliproxyexecutor.StreamResult{}
 					} else {
 						streamResult = retryStream
-						buffered, closed, bootstrapErr = readStreamBootstrap(ctx, streamResult.Chunks)
+						buffered, closed, bootstrapErr = readStreamBootstrap(ctx, streamResult.Chunks, capacityWait)
 						bootstrapErr = markUpstreamExecutionAttemptFromContext(ctx, bootstrapErr)
 						if bootstrapErr != nil {
 							warnLogUpstreamFailure(ctx, entry, provider, execModel, auth, time.Since(startRetry), bootstrapErr)
@@ -643,12 +662,15 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			}
 			atCapacity := capacityWait.record(ctx, provider, execModel, execReq.Model, bootstrapErr, streamResult.Headers, &result)
 			m.recordExecutionResult(ctx, result, auth, ephemeralResult)
+			if atCapacity && provider == "claude" {
+				bootstrapErr = withTrustedRetryAfter(bootstrapErr, result.RetryAfter)
+			}
 			bootstrapErr = annotateTrustedRetryAfterByHint(bootstrapErr)
 			bootstrapErr = newStreamBootstrapError(bootstrapErr, streamResult.Headers)
 			syncPreferredUpstreamError(&upstreamErr, bootstrapErr)
 			discardStreamChunks(streamResult.Chunks)
 			if atCapacity {
-				return nil, &codexCapacityRejection{bootstrapErr}
+				return nil, &capacityRejection{bootstrapErr}
 			}
 			if capacityWait.active() {
 				return nil, bootstrapErr

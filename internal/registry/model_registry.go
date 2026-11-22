@@ -1497,6 +1497,9 @@ func isQuotaSuspension(reason string) bool {
 // its configured model in client catalogs.
 const SuspendReasonCodexCapacity = "codex_model_capacity"
 
+// SuspendReasonClaudeCapacity retains native overloads in model catalogs.
+const SuspendReasonClaudeCapacity = "claude_model_capacity"
+
 func modelRegistrationAvailability(registration *ModelRegistration, now time.Time) (bool, time.Time) {
 	if registration == nil {
 		return false, time.Time{}
@@ -1523,7 +1526,7 @@ func modelRegistrationAvailability(registration *ModelRegistration, now time.Tim
 	quotaAndSuspended := 0
 	if registration.SuspendedClients != nil {
 		for clientID, reason := range registration.SuspendedClients {
-			if reason == SuspendReasonCodexCapacity {
+			if reason == SuspendReasonCodexCapacity || reason == SuspendReasonClaudeCapacity {
 				continue
 			}
 			if quotaTime := registration.QuotaExceededClients[clientID]; quotaTime != nil && now.Before(quotaTime.Add(modelQuotaExceededWindow)) {
@@ -1723,7 +1726,7 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 					if p, okProvider := r.clientProviders[clientID]; !okProvider || p != provider {
 						continue
 					}
-					if reason == SuspendReasonCodexCapacity {
+					if reason == SuspendReasonCodexCapacity || reason == SuspendReasonClaudeCapacity {
 						continue
 					}
 					if quotaTime := registration.QuotaExceededClients[clientID]; quotaTime != nil && now.Before(quotaTime.Add(modelQuotaExceededWindow)) {

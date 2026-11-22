@@ -267,9 +267,14 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 	// that would otherwise keep it visible in the catalog.
 	if auth.Disabled || auth.Status == StatusDisabled || (state != nil && state.Status == StatusDisabled) {
 		suspendReason = "disabled"
-	} else if isSuspended && executorKeyFromAuth(auth) == "codex" && state != nil &&
-		!hasLiveQuotaCooldown(auth, targetKey, now) && isCodexCapacityFailure(state.LastError) {
-		suspendReason = registry.SuspendReasonCodexCapacity
+	} else if isSuspended && state != nil && !hasLiveQuotaCooldown(auth, targetKey, now) {
+		provider := executorKeyFromAuth(auth)
+		if isCapacityFailure(provider, state.LastError) {
+			suspendReason = registry.SuspendReasonCodexCapacity
+			if provider == "claude" {
+				suspendReason = registry.SuspendReasonClaudeCapacity
+			}
+		}
 	}
 
 	return registry.ClientModelProjection{

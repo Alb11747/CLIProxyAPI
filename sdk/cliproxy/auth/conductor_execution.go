@@ -137,7 +137,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
 
-	ctx, capacityWait := m.withCodexCapacityWait(ctx, normalized, opts.SourceFormat)
+	ctx, capacityWait := m.withCapacityWait(ctx, normalized, opts.SourceFormat)
 	var lastErr error
 	var preferredUpstreamErr error
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
@@ -151,7 +151,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		if isRequestTerminatedError(errExec) || isRequestStopError(errExec) {
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
-		if wait, ok := m.codexCapacityRetryDelay(capacityWait, ctx, retryModel, opts, errExec); ok {
+		if wait, ok := m.capacityRetryDelay(capacityWait, ctx, retryModel, opts, errExec); ok {
 			if errWait := capacityWait.wait(ctx, retryModel, wait); errWait != nil {
 				return cliproxyexecutor.Response{}, errWait
 			}
@@ -272,7 +272,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
 
-	ctx, capacityWait := m.withCodexCapacityWait(ctx, normalized, opts.SourceFormat)
+	ctx, capacityWait := m.withCapacityWait(ctx, normalized, opts.SourceFormat)
 	var lastErr error
 	var preferredUpstreamErr error
 	homeRetryLimit := -1
@@ -307,7 +307,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if isRequestTerminatedError(errStream) || isRequestStopError(errStream) {
 			return nil, unwrapExecutionBoundaryError(errStream)
 		}
-		if wait, ok := m.codexCapacityRetryDelay(capacityWait, ctx, retryModel, opts, errStream); ok {
+		if wait, ok := m.capacityRetryDelay(capacityWait, ctx, retryModel, opts, errStream); ok {
 			if errWait := capacityWait.wait(ctx, retryModel, wait); errWait != nil {
 				return nil, errWait
 			}
@@ -545,7 +545,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	if len(providers) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
-	capacityWait := codexCapacityWaitFromContext(ctx)
+	capacityWait := capacityWaitFromContext(ctx)
 	routeModel := authSelectionModelFromOptions(opts, req.Model)
 	executionModel, restoreExecutionModel := executionModelForAuthSelection(opts, req.Model)
 	opts = ensureRequestedModelMetadata(opts, routeModel)
@@ -1018,7 +1018,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	if len(providers) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
-	capacityWait := codexCapacityWaitFromContext(ctx)
+	capacityWait := capacityWaitFromContext(ctx)
 	routeModel := authSelectionModelFromOptions(opts, req.Model)
 	responseAlias := requestedModelAliasFromOptions(opts, routeModel)
 	executionModel, restoreExecutionModel := executionModelForAuthSelection(opts, req.Model)
@@ -1326,7 +1326,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				return nil, errCtx
 			}
 			if capacityWait.active() {
-				if _, ok := errStream.(*codexCapacityRejection); ok {
+				if _, ok := errStream.(*capacityRejection); ok {
 					lastErr = errStream
 					continue
 				}

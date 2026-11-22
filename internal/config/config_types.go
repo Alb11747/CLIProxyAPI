@@ -113,6 +113,8 @@ func defaultPluginInstanceConfigNode() *yaml.Node {
 
 // ClaudeConfig configures provider-wide Claude request behavior.
 type ClaudeConfig struct {
+	// WaitForModelCapacity retries native Claude overloads before useful output.
+	WaitForModelCapacity bool `yaml:"wait-for-model-capacity" json:"wait-for-model-capacity"`
 	// ModelLevelCooling scopes Claude quota cooldowns to the requested model
 	// rather than cooling down the entire credential across all sibling models.
 	ModelLevelCooling bool `yaml:"model-level-cooling" json:"model-level-cooling"`

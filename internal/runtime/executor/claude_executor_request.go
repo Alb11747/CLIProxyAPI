@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -835,6 +836,20 @@ func classifyClaudeUpstreamError(statusCode int, headers http.Header, body []byt
 }
 
 func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) error {
+	if clienterror.IsClaudeOverload(statusCode, string(body)) {
+		return statusErr{code: 529, msg: string(body), retryAfter: clienterror.ClaudeOverloadRetryAfter(headers, time.Now())}
+	}
+	return classifyClaudeQuotaOrOtherError(statusCode, headers, body, modelLevelCooling)
+}
+
+func (e *ClaudeExecutor) classifyUpstreamError(statusCode int, headers http.Header, body []byte) error {
+	if e.requestLogProvider != "" && e.requestLogProvider != "claude" {
+		return classifyClaudeQuotaOrOtherError(statusCode, headers, body, e.modelLevelCooling())
+	}
+	return classifyClaudeUpstreamErrorWithCooling(statusCode, headers, body, e.modelLevelCooling())
+}
+
+func classifyClaudeQuotaOrOtherError(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) error {
 	var retryAfter *time.Duration
 	if statusCode == http.StatusTooManyRequests || (statusCode >= 400 && statusCode < 600) {
 		retryAfter = helps.ParseClaudeRateLimitResetForError(headers, body, time.Now())
