@@ -476,9 +476,12 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 				return nil, errCtx
 			}
 			if allowRetry && !ephemeralResult {
-				alreadyTried := didRefreshOnUnauthorized
+				alreadyTried := didRefreshOnUnauthorized || capacityWait.refreshedOnRetry(auth.ID)
 				refreshed, okRefresh := m.tryRefreshAfterUnauthorized(newUpstreamAttemptContext(ctx), auth, errStream, alreadyTried, execOpts.Headers)
 				if okRefresh {
+					if capacityWait.repickAfterRefresh(auth.ID) {
+						return nil, errClaudeCapacityRefreshRepick
+					}
 					auth = refreshed
 					publishSelectedAuthMetadata(execOpts.Metadata, auth)
 					didRefreshOnUnauthorized = true
@@ -567,10 +570,13 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 				return nil, errCtx
 			}
 			if allowRetry && !ephemeralResult {
-				alreadyTried := didRefreshOnUnauthorized
+				alreadyTried := didRefreshOnUnauthorized || capacityWait.refreshedOnRetry(auth.ID)
 				refreshed, okRefresh := m.tryRefreshAfterUnauthorized(newUpstreamAttemptContext(ctx), auth, bootstrapErr, alreadyTried, execOpts.Headers)
 				if okRefresh {
 					discardStreamChunks(streamResult.Chunks)
+					if capacityWait.repickAfterRefresh(auth.ID) {
+						return nil, errClaudeCapacityRefreshRepick
+					}
 					auth = refreshed
 					publishSelectedAuthMetadata(execOpts.Metadata, auth)
 					didRefreshOnUnauthorized = true

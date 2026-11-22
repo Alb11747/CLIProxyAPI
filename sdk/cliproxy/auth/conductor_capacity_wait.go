@@ -79,6 +79,7 @@ type capacityWait struct {
 	retryAt      map[string]time.Time
 	deadline     time.Time
 	attempt      int
+	refreshed    map[string]bool
 }
 
 // WaitsForCodexCapacity reports whether a resolved route uses local capacity retries.
@@ -122,6 +123,25 @@ func capacityWaitFromContext(ctx context.Context) *capacityWait {
 
 func (w *capacityWait) active() bool {
 	return w != nil && w.waiting
+}
+
+var errClaudeCapacityRefreshRepick = errors.New("repick after refreshing Claude credentials during capacity retry")
+
+func (w *capacityWait) refreshedOnRetry(authID string) bool {
+	return w.active() && w.provider == "claude" && w.refreshed[authID]
+}
+
+// A refreshed credential must go back through scheduler admission during a
+// Claude capacity retry. Remember the refresh across subsequent selections.
+func (w *capacityWait) repickAfterRefresh(authID string) bool {
+	if w == nil || w.provider != "claude" {
+		return false
+	}
+	if w.refreshed == nil {
+		w.refreshed = make(map[string]bool)
+	}
+	w.refreshed[authID] = true
+	return w.active()
 }
 
 func (w *capacityWait) matchesModel(model string) bool {

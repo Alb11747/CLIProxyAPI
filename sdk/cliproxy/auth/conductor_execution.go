@@ -561,6 +561,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	var lastErr error
 	var upstreamErr error
 	capacityWait.excludeCoolingAuths(tried)
+pickAuth:
 	for {
 		if errBudget := capacityWait.checkDispatchBudget(ctx, routeModel); errBudget != nil {
 			return cliproxyexecutor.Response{}, errBudget
@@ -686,7 +687,12 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					return cliproxyexecutor.Response{}, errCtx
 				}
 				refreshCtx := newUpstreamAttemptContext(execCtx)
-				if refreshed, okRefresh := m.tryRefreshAfterUnauthorized(refreshCtx, auth, errExec, didRefreshOnUnauthorized, execOpts.Headers); okRefresh {
+				alreadyTried := didRefreshOnUnauthorized || capacityWait.refreshedOnRetry(auth.ID)
+				if refreshed, okRefresh := m.tryRefreshAfterUnauthorized(refreshCtx, auth, errExec, alreadyTried, execOpts.Headers); okRefresh {
+					if capacityWait.repickAfterRefresh(auth.ID) {
+						delete(tried, auth.ID)
+						continue pickAuth
+					}
 					auth = refreshed
 					didRefreshOnUnauthorized = true
 					execCtx = newUpstreamAttemptContext(execCtx)
@@ -1301,6 +1307,10 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			pooled = false
 		}
 		streamResult, errStream := m.executeStreamWithModelPool(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil)
+		if errStream == errClaudeCapacityRefreshRepick {
+			delete(tried, auth.ID)
+			continue
+		}
 		if errStream != nil {
 			if hasUpstreamExecutionAttempt(errStream) {
 				upstreamErr = errStream
