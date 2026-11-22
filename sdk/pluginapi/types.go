@@ -628,7 +628,8 @@ type SchedulerAuthCandidate struct {
 	Attributes map[string]string
 	// Metadata contains mutable host-managed auth metadata. A true
 	// codex_capacity_cooling marks a candidate the host can retry once the
-	// model returns. Use it only to evaluate strict account bindings.
+	// model returns. Its codex_capacity_retry_at is an RFC3339 timestamp.
+	// Use these for strict bindings and to order waits when no account is ready.
 	Metadata map[string]any
 }
 

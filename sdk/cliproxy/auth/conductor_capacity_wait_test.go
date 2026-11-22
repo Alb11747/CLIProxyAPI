@@ -136,6 +136,12 @@ func TestCodexCapacityWaitKeepsRouterStallPinVisible(t *testing.T) {
 						if cooling != wantCooling {
 							t.Fatalf("candidate capacity marker = %v, want %v", cooling, wantCooling)
 						}
+						if cooling {
+							want := attempts[0].Add(time.Second).UTC().Format(time.RFC3339Nano)
+							if candidate.Metadata["codex_capacity_retry_at"] != want {
+								t.Fatalf("candidate retry timestamp = %v, want %s", candidate.Metadata["codex_capacity_retry_at"], want)
+							}
+						}
 						return pluginapi.SchedulerPickResponse{Handled: true, AuthID: pinnedID}, true, nil
 					}
 				}

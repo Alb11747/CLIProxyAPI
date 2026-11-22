@@ -1082,8 +1082,11 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 	}
 	for i := range req.Candidates {
 		candidate := &req.Candidates[i]
-		if _, cooling := capacityCooldowns[candidate.ID]; cooling {
-			candidate.Metadata = map[string]any{"codex_capacity_cooling": true}
+		if cooldown, cooling := capacityCooldowns[candidate.ID]; cooling {
+			candidate.Metadata = map[string]any{
+				"codex_capacity_cooling":  true,
+				"codex_capacity_retry_at": cooldown.until.UTC().Format(time.RFC3339Nano),
+			}
 		}
 	}
 	// Use the already-enriched canonical identity. Do not run the selector or
