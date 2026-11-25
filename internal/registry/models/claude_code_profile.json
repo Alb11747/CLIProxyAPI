@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "user_agent": "claude-cli/2.1.280 (external, cli)",
-  "package_version": "0.112.1",
-  "runtime_version": "v26.3.0",
+  "user_agent": "claude-cli/2.1.321 (external, cli)",
+  "package_version": "0.128.0",
+  "runtime_version": "v26.12.1",
   "os": "MacOS",
   "arch": "arm64"
 }
