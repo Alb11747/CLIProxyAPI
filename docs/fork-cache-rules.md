@@ -1,8 +1,10 @@
 # Prompt-cache hit rate rules
 
-No change may lower the prompt-cache hit rate. Cache misses spend real subscription quota: rewriting a large context cold costs many times what a cached turn uses. Any change that can affect cache reuse requires measuring the hit rate before and after, like any other regression.
+This rule applies only to changes that alter how live or warm sessions reuse their prompt cache: routing or account moves of warm sessions, changing a running session's prompt prefix or tool list mid-session, session teardown, resume or compaction behaviour, wait and keep-warm timing near the cache TTL, and hot reloads or restarts that drop routing. Adding a tool, op, or feature, deploying a new build that new or restarted sessions pick up, and one-time cold starts after a planned restart are fine—never drop, reshape, or avoid a feature over a hypothetical cache miss.
 
-When designing or reviewing a change, list every place where the prompt cache could be missed and explain why each case is safe:
+Cache misses on live traffic spend real subscription quota: rewriting a large context cold costs many times what a cached turn uses. When a change plausibly lowers the hit rate of real traffic, measure before and after, like any other regression.
+
+When a change touches one of those cache-reuse paths, check the relevant surfaces below and verify each affected case is safe:
 
 - **Plugin host hot reloads and routing gaps:** `internal/pluginhost/host.go` (`ApplyConfig`, `rollbackReplacement`, `detachUnselectedPlugins`) and `internal/watcher/config_reload.go` must never drop an active scheduler/router plugin or publish an empty snapshot on a failed or rejected config reload, file-selection error, or plugin replacement; even a brief routing gap sends warm sessions to host round-robin and rewrites caches across accounts.
 - **Session affinity and identity stability:** preserve `SessionAffinitySelector` bindings (`sdk/cliproxy/auth/selector.go`), canonical/execution session ID extraction, Codex `prompt_cache_key` / `prompt_cache_retention` forwarding, and WebSocket execution sessions (`internal/runtime/executor/codex_websockets_executor.go`); rebinding on transient errors or changing session-ID derivation breaks affinity and forces cold fills.
