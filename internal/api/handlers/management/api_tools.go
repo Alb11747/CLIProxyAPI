@@ -40,6 +40,7 @@ type apiCallRequest struct {
 	ProxyURL        string            `json:"proxy_url"`
 	Header          map[string]string `json:"header"`
 	Data            string            `json:"data"`
+	RefreshUsage    bool              `json:"refresh_usage"`
 }
 
 type apiCallResponse struct {
@@ -141,6 +142,12 @@ func (h *Handler) APICall(c *gin.Context) {
 	if reqHeaders == nil {
 		reqHeaders = map[string]string{}
 	}
+	subscriptionToken := false
+	for name, value := range reqHeaders {
+		if strings.EqualFold(name, "Authorization") && strings.TrimSpace(value) == "Bearer $TOKEN$" {
+			subscriptionToken = true
+		}
+	}
 
 	var hostOverride string
 	var token string
@@ -217,7 +224,9 @@ func (h *Handler) APICall(c *gin.Context) {
 	}
 	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
 
-	cacheable := auth != nil && isUsageCheck(method, urlStr, body.Data)
+	refreshUsage := c.GetBool(ConfigV8ContextKey) && body.RefreshUsage && subscriptionToken && hostOverride == "" &&
+		req.Header.Get("Authorization") == "Bearer "+token && auth != nil && isUsageCheck(method, urlStr, body.Data)
+	cacheable := auth != nil && !refreshUsage && isUsageCheck(method, urlStr, body.Data)
 	if cacheable {
 		// A disconnected caller must not cancel the upstream read shared with
 		// other clients. The management client's timeout still bounds the load.
@@ -247,6 +256,12 @@ func (h *Handler) APICall(c *gin.Context) {
 				respBody = []byte(normalized)
 				resp.Header.Del("Content-Length")
 				resp.Header.Del("ETag")
+			}
+		}
+		if refreshUsage && resp.StatusCode == http.StatusOK && resp.Request != nil && resp.Request.URL.String() == req.URL.String() {
+			available := subscriptionUsageAvailable(auth.Provider, req.URL.String(), respBody)
+			if errRecover := h.authManager.RecoverSubscriptionQuota(c.Request.Context(), auth, available); errRecover != nil {
+				log.WithError(errRecover).Warn("could not persist recovered subscription cooldown")
 			}
 		}
 		return apiCallResponse{StatusCode: resp.StatusCode, Header: resp.Header, Body: string(respBody)}, nil
