@@ -3,12 +3,14 @@ package auth
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // Request-scoped error actions.
@@ -18,6 +20,50 @@ const (
 	RequestScopedActionContinue            = "continue"
 	RequestScopedActionContinueAndCooldown = "continue-and-cooldown"
 )
+
+type schedulerResponseError struct {
+	authError         *Error
+	body              string
+	retryAfterSeconds int
+}
+
+func newSchedulerRejection(code, message string, resp pluginapi.SchedulerPickResponse) error {
+	err := &Error{Code: code, Message: message}
+	if resp.RejectHTTPStatus < 400 || resp.RejectHTTPStatus > 599 {
+		return err
+	}
+	err.HTTPStatus = resp.RejectHTTPStatus
+	body := strings.TrimSpace(string(resp.RejectBody))
+	if !strings.HasPrefix(body, "{") || !json.Valid([]byte(body)) {
+		body = ""
+	}
+	if body == "" && resp.RejectRetryAfterSeconds <= 0 {
+		return err
+	}
+	return schedulerResponseError{authError: err, body: body, retryAfterSeconds: resp.RejectRetryAfterSeconds}
+}
+
+func (err schedulerResponseError) Error() string {
+	if err.body != "" {
+		return err.body
+	}
+	return err.authError.Error()
+}
+
+func (err schedulerResponseError) Unwrap() error { return err.authError }
+
+// IsSchedulerRejectionResponse reports whether a scheduler supplied a downstream response.
+func IsSchedulerRejectionResponse(err error) bool {
+	var rejection schedulerResponseError
+	return errors.As(err, &rejection)
+}
+
+func (err schedulerResponseError) SafeResponseHeaders() http.Header {
+	if err.retryAfterSeconds <= 0 {
+		return nil
+	}
+	return http.Header{"Retry-After": {strconv.Itoa(err.retryAfterSeconds)}}
+}
 
 type requestStopError struct {
 	error

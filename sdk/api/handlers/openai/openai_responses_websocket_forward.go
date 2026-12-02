@@ -416,7 +416,7 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	if coreauth.IsTerminalAuthError(errMsg.Error) {
 		return true
 	}
-	if coreauth.IsCodexCapacityDeferred(errMsg.Error) {
+	if coreauth.IsSchedulerRejectionResponse(errMsg.Error) || coreauth.IsCodexCapacityDeferred(errMsg.Error) {
 		return true
 	}
 	if len(coreauth.CodexRateLimitHeaders(errMsg.Error)) > 0 {
@@ -776,10 +776,14 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		return nil, errSet
 	}
 
-	if errMsg != nil && errMsg.Addon != nil {
+	if errMsg != nil {
+		responseHeaders := errMsg.Addon
+		if coreauth.IsSchedulerRejectionResponse(errMsg.Error) {
+			responseHeaders = coreauth.SafeResponseHeaders(errMsg.Error)
+		}
 		headers := []byte(`{}`)
 		hasHeaders := false
-		for key, values := range errMsg.Addon {
+		for key, values := range responseHeaders {
 			if len(values) == 0 {
 				continue
 			}

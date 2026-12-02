@@ -652,25 +652,34 @@ type SchedulerPickResponse struct {
 	// RejectHTTPStatus optionally distinguishes permanent rejections from temporary failures.
 	// Only HTTP error statuses (400-599) are honored; zero retains the host default.
 	RejectHTTPStatus int
+	// RejectBody is an optional downstream JSON error object. A valid
+	// RejectHTTPStatus is required to use it.
+	RejectBody json.RawMessage `json:",omitempty"`
+	// RejectRetryAfterSeconds supplies Retry-After for an explicit HTTP rejection.
+	RejectRetryAfterSeconds int `json:",omitempty"`
 }
 
 // UnmarshalJSON supports both Go struct field names and snake_case field names.
 func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	type rawResponse struct {
-		AuthID              *string `json:"AuthID"`
-		AltAuthID           *string `json:"auth_id"`
-		DelegateBuiltin     *string `json:"DelegateBuiltin"`
-		AltDelegate         *string `json:"delegate_builtin"`
-		Handled             *bool   `json:"Handled"`
-		AltHandled          *bool   `json:"handled"`
-		Reject              *bool   `json:"Reject"`
-		AltReject           *bool   `json:"reject"`
-		RejectReason        *string `json:"RejectReason"`
-		AltRejectReason     *string `json:"reject_reason"`
-		RejectCode          *string `json:"RejectCode"`
-		AltRejectCode       *string `json:"reject_code"`
-		RejectHTTPStatus    *int    `json:"RejectHTTPStatus"`
-		AltRejectHTTPStatus *int    `json:"reject_http_status"`
+		AuthID                     *string         `json:"AuthID"`
+		AltAuthID                  *string         `json:"auth_id"`
+		DelegateBuiltin            *string         `json:"DelegateBuiltin"`
+		AltDelegate                *string         `json:"delegate_builtin"`
+		Handled                    *bool           `json:"Handled"`
+		AltHandled                 *bool           `json:"handled"`
+		Reject                     *bool           `json:"Reject"`
+		AltReject                  *bool           `json:"reject"`
+		RejectReason               *string         `json:"RejectReason"`
+		AltRejectReason            *string         `json:"reject_reason"`
+		RejectCode                 *string         `json:"RejectCode"`
+		AltRejectCode              *string         `json:"reject_code"`
+		RejectHTTPStatus           *int            `json:"RejectHTTPStatus"`
+		AltRejectHTTPStatus        *int            `json:"reject_http_status"`
+		RejectBody                 json.RawMessage `json:"RejectBody"`
+		AltRejectBody              json.RawMessage `json:"reject_body"`
+		RejectRetryAfterSeconds    *int            `json:"RejectRetryAfterSeconds"`
+		AltRejectRetryAfterSeconds *int            `json:"reject_retry_after_seconds"`
 	}
 	var raw rawResponse
 	if errUnmarshal := json.Unmarshal(data, &raw); errUnmarshal != nil {
@@ -710,6 +719,15 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 		r.RejectHTTPStatus = *raw.RejectHTTPStatus
 	} else if raw.AltRejectHTTPStatus != nil {
 		r.RejectHTTPStatus = *raw.AltRejectHTTPStatus
+	}
+	r.RejectBody = raw.RejectBody
+	if len(r.RejectBody) == 0 {
+		r.RejectBody = raw.AltRejectBody
+	}
+	if raw.RejectRetryAfterSeconds != nil {
+		r.RejectRetryAfterSeconds = *raw.RejectRetryAfterSeconds
+	} else if raw.AltRejectRetryAfterSeconds != nil {
+		r.RejectRetryAfterSeconds = *raw.AltRejectRetryAfterSeconds
 	}
 	return nil
 }

@@ -1142,11 +1142,7 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		if rejectMessage == "" {
 			rejectMessage = "scheduler rejected candidate selection"
 		}
-		status := resp.RejectHTTPStatus
-		if status < 400 || status > 599 {
-			status = 0
-		}
-		return nil, true, wrapRequestStopError(&Error{Code: rejectCode, Message: rejectMessage, HTTPStatus: status})
+		return nil, true, wrapRequestStopError(newSchedulerRejection(rejectCode, rejectMessage, resp))
 	}
 	// An empty pool still lets the plugin explain the assigned account's limit.
 	// It cannot select or delegate around the host's availability restrictions.
