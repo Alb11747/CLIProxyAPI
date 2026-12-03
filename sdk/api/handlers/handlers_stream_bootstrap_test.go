@@ -455,12 +455,18 @@ func TestExecuteStreamWithAuthManager_ResolvesBootstrapRetryHeadersBeforeReturn(
 }
 
 type bootstrapStreamExecutor struct {
-	mu     sync.Mutex
-	calls  int
-	stream func(context.Context, int) (*coreexecutor.StreamResult, error)
+	mu       sync.Mutex
+	calls    int
+	provider string
+	stream   func(context.Context, int) (*coreexecutor.StreamResult, error)
 }
 
-func (*bootstrapStreamExecutor) Identifier() string { return "bootstrap-test" }
+func (e *bootstrapStreamExecutor) Identifier() string {
+	if e.provider != "" {
+		return e.provider
+	}
+	return "bootstrap-test"
+}
 
 func (e *bootstrapStreamExecutor) Execute(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
 	return coreexecutor.Response{}, &coreauth.Error{Code: "not_implemented", Message: "Execute not implemented"}
@@ -552,6 +558,74 @@ func TestExecuteStreamWithAuthManager_RetriesAfterDroppedBootstrapPayload(t *tes
 	}
 	if strings.Join(intercepted, ",") != "drop,ok" {
 		t.Fatalf("intercepted payloads = %v, want [drop ok] without double interception", intercepted)
+	}
+}
+
+type subscriptionTestScheduler struct{}
+
+func (subscriptionTestScheduler) PickAuth(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+	if len(req.Candidates) == 0 {
+		return pluginapi.SchedulerPickResponse{}, false, nil
+	}
+	return pluginapi.SchedulerPickResponse{Handled: true, AuthID: req.Candidates[0].ID, SubscriptionFailover: true}, true, nil
+}
+
+func TestSubscriptionQuotaHandlerBootstrapRetry(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		name := "legacy retry without router"
+		if committed {
+			name = "committed HTTP keepalive blocks router retry"
+		}
+		t.Run(name, func(t *testing.T) {
+			executor := &bootstrapStreamExecutor{provider: "codex", stream: func(_ context.Context, call int) (*coreexecutor.StreamResult, error) {
+				chunks := make(chan coreexecutor.StreamChunk, 2)
+				if call == 1 {
+					chunks <- coreexecutor.StreamChunk{Payload: []byte("drop")}
+					chunks <- coreexecutor.StreamChunk{Err: &coreauth.Error{HTTPStatus: 429, Message: `{"error":{"type":"usage_limit_reached"}}`}}
+				} else {
+					chunks <- coreexecutor.StreamChunk{Payload: []byte("ok")}
+				}
+				close(chunks)
+				return &coreexecutor.StreamResult{Chunks: chunks}, nil
+			}}
+			handler, manager := registerBootstrapExecutor(t, executor)
+			handler.SetPluginHost(&handlerInterceptorTestHost{interceptStreamChunk: func(_ context.Context, req pluginapi.StreamChunkInterceptRequest) pluginapi.StreamChunkInterceptResponse {
+				return pluginapi.StreamChunkInterceptResponse{Body: cloneBytes(req.Body), DropChunk: string(req.Body) == "drop"}
+			}})
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			ctx := withSubscriptionOutput(context.Background(), c)
+			if committed {
+				manager.SetPluginScheduler(subscriptionTestScheduler{})
+				if _, err := c.Writer.Write([]byte("\n")); err != nil {
+					t.Fatal(err)
+				}
+				c.Writer.Flush()
+			}
+			data, _, errs := handler.ExecuteStreamWithAuthManager(ctx, "openai", "bootstrap-model", []byte(`{"model":"bootstrap-model"}`), "")
+			var payload []byte
+			for chunk := range data {
+				payload = append(payload, chunk...)
+			}
+			var status int
+			for msg := range errs {
+				if msg != nil {
+					status = msg.StatusCode
+				}
+			}
+			if committed {
+				if status != 429 || len(payload) != 0 || executor.Calls() != 1 || !recorder.Flushed {
+					t.Fatalf("retry after keepalive: status=%d payload=%q attempts=%d", status, payload, executor.Calls())
+				}
+				phases := coreauth.SubscriptionQuotaMetadata(ctx, nil, false)["cliproxy_subscription_quota"].(map[string]map[string]uint64)
+				if phases["codex"]["after_output"] != 1 {
+					t.Fatalf("wrong output phase: %v", phases)
+				}
+			} else if status != 0 || string(payload) != "ok" || executor.Calls() != 2 {
+				t.Fatalf("legacy retry did not complete: status=%d payload=%q attempts=%d", status, payload, executor.Calls())
+			}
+		})
 	}
 }
 

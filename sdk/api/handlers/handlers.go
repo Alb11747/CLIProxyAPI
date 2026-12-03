@@ -652,6 +652,9 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 		}()
 	}
 	newCtx = context.WithValue(newCtx, "gin", c)
+	if c != nil && c.Request != nil {
+		newCtx = withSubscriptionOutput(newCtx, c)
+	}
 	newCtx = coreusage.CaptureIdentity(newCtx)
 	newCtx = coreauth.WithCodexClientRequest(newCtx, coreauth.IsCodexClientRequest(newCtx))
 	newCtx = context.WithValue(newCtx, "handler", handler)

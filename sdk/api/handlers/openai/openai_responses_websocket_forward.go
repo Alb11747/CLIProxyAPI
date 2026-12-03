@@ -31,6 +31,7 @@ type responsesWebsocketForwardOptions struct {
 	suppressError            func(*interfaces.ErrorMessage) bool
 	keepAliveInterval        *time.Duration
 	localInterrupt           *responsesLocalInterrupt
+	outputContext            context.Context
 	// websocketOwned reports whether this turn runs on an upstream
 	// websocket. While true, no interrupt may claim the local HTTP path.
 	websocketOwned func() bool
@@ -166,7 +167,10 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			cancel(c.Request.Context().Err())
 			return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, c.Request.Context().Err()
 		case <-keepAliveC:
-			if errPing := writer.writePing(); errPing != nil {
+			finish := coreauth.BeginSubscriptionOutput(opts.outputContext)
+			errPing := writer.writePing()
+			finish(errPing == nil)
+			if errPing != nil {
 				cancel(errPing)
 				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errPing
 			}
@@ -337,7 +341,10 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					// reactivated it.
 					opts.localInterrupt.deactivate()
 				}
-				if errWrite := writeResponsesWebsocketPayload(writer, wsTimelineLog, payloads[i], time.Now()); errWrite != nil {
+				finish := coreauth.BeginSubscriptionOutput(opts.outputContext)
+				errWrite := writeResponsesWebsocketPayload(writer, wsTimelineLog, payloads[i], time.Now())
+				finish(errWrite == nil)
+				if errWrite != nil {
 					log.Warnf(
 						"responses websocket: downstream_out write failed id=%s event=%s error=%v",
 						sessionID,

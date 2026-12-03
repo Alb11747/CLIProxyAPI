@@ -386,6 +386,14 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			case <-ctx.Done():
 			}
 		}
+		emitSubscriptionLimit := func(line []byte) bool {
+			data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+			if !ok || !claudeSubscriptionQuotaBody(bytes.TrimSpace(data)) {
+				return false
+			}
+			emitResponseError(e.classifyUpstreamError(http.StatusTooManyRequests, httpResp.Header, bytes.TrimSpace(data)))
+			return true
+		}
 
 		// If the response target is Claude, directly forward complete SSE events without translation.
 		if responseFormat == to {
@@ -413,6 +421,9 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			for scanner.Scan() {
 				line := scanner.Bytes()
 				helps.AppendAPIResponseChunk(ctx, e.cfg, line)
+				if emitSubscriptionLimit(line) {
+					return
+				}
 				reporter.ObserveResponseModel(line)
 				streamUsage.ObserveClaudeStream(line)
 				restoredLine, errRestore := restoreClaudeOAuthToolNamesFromStreamLine(line, oauthToolNamesReverseMap)
@@ -477,6 +488,10 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		upstreamCompleted := false
 		for scanner.Scan() {
 			line := scanner.Bytes()
+			if emitSubscriptionLimit(line) {
+				helps.AppendAPIResponseChunk(ctx, e.cfg, line)
+				return
+			}
 			eventBuf.Write(line)
 			eventBuf.WriteByte('\n')
 			if len(bytes.TrimSpace(line)) == 0 {

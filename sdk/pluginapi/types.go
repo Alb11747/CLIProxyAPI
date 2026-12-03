@@ -657,6 +657,8 @@ type SchedulerPickResponse struct {
 	RejectBody json.RawMessage `json:",omitempty"`
 	// RejectRetryAfterSeconds supplies Retry-After for an explicit HTTP rejection.
 	RejectRetryAfterSeconds int `json:",omitempty"`
+	// SubscriptionFailover authorizes the explicit AuthID for a native quota retry.
+	SubscriptionFailover bool `json:"subscription_failover,omitempty"`
 }
 
 // UnmarshalJSON supports both Go struct field names and snake_case field names.
@@ -680,11 +682,13 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 		AltRejectBody              json.RawMessage `json:"reject_body"`
 		RejectRetryAfterSeconds    *int            `json:"RejectRetryAfterSeconds"`
 		AltRejectRetryAfterSeconds *int            `json:"reject_retry_after_seconds"`
+		SubscriptionFailover       bool            `json:"subscription_failover"`
 	}
 	var raw rawResponse
 	if errUnmarshal := json.Unmarshal(data, &raw); errUnmarshal != nil {
 		return errUnmarshal
 	}
+	r.SubscriptionFailover = raw.SubscriptionFailover
 	if raw.AuthID != nil {
 		r.AuthID = *raw.AuthID
 	} else if raw.AltAuthID != nil {

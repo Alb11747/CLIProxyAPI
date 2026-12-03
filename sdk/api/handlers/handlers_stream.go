@@ -551,11 +551,13 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		if streamCanceledBeforeRead || bootstrapErr != nil || bootstrapStreamErr == nil {
 			break
 		}
-		if bootstrapRetries >= maxBootstrapRetries || !bootstrapEligible(bootstrapStreamErr) {
+		retryCtx, quotaError, quotaAllowed := h.AuthManager.SubscriptionStreamRetry(ctx, opts, bootstrapStreamErr)
+		if quotaError && !quotaAllowed || !quotaError && (bootstrapRetries >= maxBootstrapRetries || !bootstrapEligible(bootstrapStreamErr)) {
 			bootstrapErr = executionErrorMessage(bootstrapStreamErr)
 			break
 		}
 		bootstrapRetries++
+		ctx = retryCtx
 		retryResult, retryErr := h.AuthManager.ExecuteStream(ctx, providers, req, opts)
 		if retryErr != nil {
 			originalBootstrapErr := executionErrorMessage(bootstrapStreamErr)

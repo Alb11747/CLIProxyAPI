@@ -24,6 +24,34 @@ type retryAfterProvider interface {
 	RetryAfter() *time.Duration
 }
 
+func TestSubscriptionQuotaClaudeSSEIsTypedBeforeItCanBeForwarded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"5-hour limit exceeded.\"}}\n\n")
+	}))
+	defer srv.Close()
+	auth := &cliproxyauth.Auth{Provider: "claude", Attributes: map[string]string{"api_key": "test-key", "base_url": srv.URL}}
+	executor := NewClaudeExecutor(&config.Config{})
+	for _, format := range []sdktranslator.Format{sdktranslator.FormatClaude, sdktranslator.FormatOpenAIResponse} {
+		stream, err := executor.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+			Model:   "claude-sonnet-4-6",
+			Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: format})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunk := <-stream.Chunks
+		var quota interface{ IsSubscriptionQuota() bool }
+		var status interface{ StatusCode() int }
+		if len(chunk.Payload) != 0 || !errors.As(chunk.Err, &quota) || !quota.IsSubscriptionQuota() ||
+			!errors.As(chunk.Err, &status) || status.StatusCode() != http.StatusTooManyRequests {
+			t.Fatalf("%s exposed an untyped quota refusal: %+v", format, chunk)
+		}
+		for range stream.Chunks {
+		}
+	}
+}
+
 func TestClaudeExecutor_HonorsAnthropicRateLimitHeaders_Execute(t *testing.T) {
 	now := time.Now()
 	sevenDayReset := now.Add(7 * 24 * time.Hour).Unix()

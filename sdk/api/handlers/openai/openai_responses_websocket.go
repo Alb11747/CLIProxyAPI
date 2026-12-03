@@ -955,6 +955,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				toolCacheTurn:            toolCacheTurn,
 				suppressError:            replayPinnedAuthFailure,
 				localInterrupt:           localInterrupt,
+				outputContext:            cliCtx,
 				websocketOwned: func() bool {
 					return attemptedUpstreamMode == responsesWebsocketUpstreamModeWS
 				},

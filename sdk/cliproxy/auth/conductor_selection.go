@@ -1048,12 +1048,19 @@ func clearSchedulerSelectionID(meta map[string]any) {
 }
 
 func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginScheduler, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth, capacityCooldowns map[string]capacityCooldown) (*Auth, bool, error) {
+	retry := quotaRetryFromContext(ctx)
 	if scheduler == nil {
 		clearSchedulerSelectionID(opts.Metadata)
+		if retry.cause != nil {
+			return nil, true, wrapRequestStopError(retry.cause)
+		}
 		return nil, false, nil
 	}
 	if state, ok := scheduler.(pluginSchedulerState); ok && !state.HasScheduler() {
 		clearSchedulerSelectionID(opts.Metadata)
+		if retry.cause != nil {
+			return nil, true, wrapRequestStopError(retry.cause)
+		}
 		return nil, false, nil
 	}
 	opts.EnsureMetadata()
@@ -1081,6 +1088,13 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		Candidates: schedulerAuthCandidates(candidates),
 	}
 	delete(req.Options.Metadata, "claude_capacity_retry")
+	delete(req.Options.Metadata, subscriptionRetryFromKey)
+	if retry.cause != nil {
+		if req.Options.Metadata == nil {
+			req.Options.Metadata = make(map[string]any)
+		}
+		req.Options.Metadata[subscriptionRetryFromKey] = retry.auth
+	}
 	wait := capacityWaitFromContext(ctx)
 	if wait.active() && wait.provider == "claude" {
 		if req.Options.Metadata == nil {
@@ -1126,6 +1140,20 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 	if !claudePickStart.IsZero() {
 		// A genuine quota hold belongs to the router and has its own budget.
 		wait.deadline = wait.deadline.Add(time.Since(claudePickStart))
+	}
+	if retry.cause != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return nil, true, errCtx
+		}
+		selected := pickSchedulerAuthByID(candidates, resp.AuthID)
+		_, cooling := capacityCooldowns[resp.AuthID]
+		if errPick != nil || !handled || !resp.Handled || resp.Reject || !resp.SubscriptionFailover ||
+			selected == nil || cooling || selected.ID == retry.auth ||
+			executorKeyFromAuth(selected) != retry.provider || quotaTracking(ctx).output.Load() != outputUnwritten {
+			return nil, true, wrapRequestStopError(retry.cause)
+		}
+		keepSelectionID = true
+		return selected, true, nil
 	}
 	if errPick != nil {
 		return nil, true, errPick
@@ -2527,7 +2555,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 
 	wait := capacityWaitFromContext(ctx)
-	if m.hasPluginScheduler() || !m.useSchedulerFastPath(providers...) || (wait.active() && wait.provider == "claude") {
+	if quotaRetryFromContext(ctx).cause != nil || m.hasPluginScheduler() || !m.useSchedulerFastPath(providers...) || (wait.active() && wait.provider == "claude") {
 		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 	}
 

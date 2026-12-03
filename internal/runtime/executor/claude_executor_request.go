@@ -810,7 +810,12 @@ func (claudeEntitlementError) IsCredentialScoped() bool {
 
 type claudeRateLimitError struct {
 	statusErr
-	credentialScoped bool
+	credentialScoped  bool
+	subscriptionQuota bool
+}
+
+func (e claudeRateLimitError) IsSubscriptionQuota() bool {
+	return e.subscriptionQuota
 }
 
 func (e claudeRateLimitError) IsCredentialScoped() bool {
@@ -856,16 +861,27 @@ func classifyClaudeQuotaOrOtherError(statusCode int, headers http.Header, body [
 	}
 	err := statusErr{code: statusCode, msg: string(body), retryAfter: retryAfter}
 	if statusCode == http.StatusTooManyRequests {
-		if !modelLevelCooling && helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers) {
-			return claudeRateLimitError{statusErr: err, credentialScoped: true}
+		unifiedRejection := helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers)
+		if !modelLevelCooling && unifiedRejection {
+			return claudeRateLimitError{statusErr: err, credentialScoped: true, subscriptionQuota: true}
 		}
 		if claudeBodyIndicatesFastModeCredits(body) {
 			return claudeEntitlementError{err}
 		}
-		// Ordinary model-level Claude 429 (not a unified 5h/7d rejection)
-		return claudeRateLimitError{statusErr: err, credentialScoped: false}
+		return claudeRateLimitError{statusErr: err, subscriptionQuota: unifiedRejection || claudeSubscriptionQuotaBody(body)}
 	}
 	return err
+}
+
+func claudeSubscriptionQuotaBody(body []byte) bool {
+	if gjson.GetBytes(body, "error.type").String() != "rate_limit_error" {
+		return false
+	}
+	msg := strings.ToLower(gjson.GetBytes(body, "error.message").String())
+	return !claudeBodyIndicatesFastModeCredits(body) &&
+		(strings.Contains(msg, "5-hour") || strings.Contains(msg, "7-day") ||
+			strings.Contains(msg, "5h rate limit") || strings.Contains(msg, "7d rate limit") ||
+			strings.Contains(msg, "usage limit reached") || strings.Contains(msg, "hit your usage limit"))
 }
 
 // claudeBodyIndicatesFastModeCredits matches Anthropic's fast-mode entitlement

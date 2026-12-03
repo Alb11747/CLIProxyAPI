@@ -159,6 +159,7 @@ func (t *requestLifecycleTracker) complete(outcome pluginapi.RequestCompletionOu
 		// failed before invoking a scheduler plugin. Never trust inbound metadata
 		// or copy arbitrary error text/headers into these diagnostics.
 		completion.Metadata = maps.Clone(completion.Metadata)
+		completion.Metadata = coreauth.SubscriptionQuotaMetadata(t.ctx, completion.Metadata, outcome == pluginapi.RequestCompletionSucceeded)
 		for _, key := range []string{"cliproxy_failure_code", "cliproxy_retry_after_seconds", "cliproxy_reset_at"} {
 			delete(completion.Metadata, key)
 		}
