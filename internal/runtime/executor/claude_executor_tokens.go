@@ -231,6 +231,7 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 	if !explicitCacheMode {
 		normalizeCacheControlTTLDoc(doc)
 	}
+	normalizeCacheControlScopeDoc(doc)
 
 	if fp.MCPAlias && cloaked {
 		mcpAliases := resolveClaudeMCPAliasOptions(ctx, opts.Metadata, req.Metadata)
