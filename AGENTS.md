@@ -41,6 +41,10 @@ go build -o test-output ./cmd/server && rm test-output # Verify compile (REQUIRE
 - `sdk/cliproxy/` — Embeddable SDK entry (service/builder/watchers/pipeline)
 - `test/` — Cross-module integration tests
 
+## Shared Credential Logic
+- Implement shared credential rules once in CLIProxyAPI and expose them through its public SDK. CLIProxyAPIHome must call the SDK directly and keep only project-specific logic, such as persistence and cluster scheduling.
+- Verify that CLIProxyAPIHome inherits compatible rule changes for existing providers by updating only the CLIProxyAPI dependency in `go.mod`.
+
 ## Code Conventions
 - Keep changes small and simple (KISS)
 - Before starting any major feature or change in this fork, fetch `origin` (router-for-me/CLIProxyAPI) and merge or rebase its `main` first, so the work builds on current upstream and does not redo or conflict with upstream changes. Do the same before major changes to the quota router plugin (CLIProxyQuotaRouter), which runs inside this host.
