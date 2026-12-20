@@ -64,6 +64,7 @@ func (s *Service) Run(ctx context.Context) error {
 		forceHomeRuntimeConfig(s.cfg)
 		cfg = s.cfg
 		s.cfgMu.Unlock()
+		s.applyKVStoreConfig(cfg)
 		redisqueue.SetUsageStatisticsEnabled(true)
 	}
 
@@ -79,6 +80,7 @@ func (s *Service) Run(ctx context.Context) error {
 		if errEnsureAuthDir := s.ensureAuthDir(); errEnsureAuthDir != nil {
 			return errEnsureAuthDir
 		}
+		s.applyKVStoreConfig(cfg)
 	}
 
 	s.applyRetryConfig(cfg)
@@ -103,6 +105,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	if !homeEnabled {
+		s.startCopilotCatalogRefresh(ctx)
 		tokenResult, err := s.tokenProvider.Load(ctx, cfg)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			return err
@@ -283,17 +286,45 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var refreshErr error
+	if s.coreManager != nil {
+		s.shutdownRefreshWaiters.Add(1)
+		errStopRefresh := s.coreManager.StopAutoRefreshContext(ctx)
+		if errStopRefresh != nil {
+			log.Errorf("failed to stop auth auto-refresh: %v", errStopRefresh)
+			refreshErr = errStopRefresh
+			if s.shutdownRefreshWaiters.Add(-1) > 0 || !s.shutdownCleanupStarted.CompareAndSwap(false, true) {
+				return refreshErr
+			}
+		} else {
+			s.shutdownRefreshWaiters.Add(-1)
+		}
+	}
+
 	var shutdownErr error
 	s.shutdownOnce.Do(func() {
-		if ctx == nil {
-			ctx = context.Background()
-		}
+		s.shutdownCleanupStarted.Store(true)
 
 		s.homeMu.Lock()
 		runCancel := s.runCancel
 		s.homeMu.Unlock()
 		if runCancel != nil {
 			runCancel()
+		}
+		s.cfgMu.RLock()
+		catalogs := s.copilotCatalogs
+		s.cfgMu.RUnlock()
+		if catalogs != nil {
+			catalogs.cancel()
+			select {
+			case <-catalogs.done:
+			case <-ctx.Done():
+				shutdownErr = ctx.Err()
+			}
 		}
 
 		s.homeLifecycleMu.Lock()
@@ -399,10 +430,18 @@ func (s *Service) Shutdown(ctx context.Context) error {
 			}
 		}
 
+		if errShutdownKV := s.shutdownKVStore(); errShutdownKV != nil {
+			log.Errorf("failed to stop local kv store: %v", errShutdownKV)
+			if shutdownErr == nil {
+				shutdownErr = errShutdownKV
+			}
+		}
+
+		s.shutdownAntigravitySnapshotTracking()
 		helps.RetireProxyPoolPublisher(s.proxyPoolPublisher)
 		usage.StopDefault()
 	})
-	return shutdownErr
+	return errors.Join(refreshErr, shutdownErr)
 }
 
 func (s *Service) ensureAuthDir() error {
@@ -443,9 +482,18 @@ func (s *Service) startModelCatalogUpdaters(ctx context.Context) <-chan struct{}
 	close(noCatalogs)
 	var refreshed <-chan struct{} = noCatalogs
 	if cfg != nil {
-		refreshed = registry.StartModelCatalogUpdaters(ctx, cfg.Models, cfg.Home.Enabled)
+		refreshed = registry.StartModelCatalogUpdatersWithProxyProvider(ctx, cfg.Models, cfg.Home.Enabled, s.currentProxyURL)
 		proxyURL = cfg.ProxyURL
 	}
 	executor.StartXAIVersionUpdater(ctx, proxyURL)
+	sdkAuth.StartAntigravityVersionUpdaterWithProxyProvider(ctx, s.currentProxyURL)
 	return refreshed
+}
+
+func (s *Service) currentProxyURL() string {
+	cfg := s.currentConfig()
+	if cfg == nil {
+		return ""
+	}
+	return cfg.ProxyURL
 }

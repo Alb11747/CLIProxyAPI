@@ -2,8 +2,7 @@ package watcher
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+
 	"fmt"
 	"os"
 	"path/filepath"
@@ -66,7 +65,7 @@ func TestConfigDirectoryWatch(t *testing.T) {
 	configPath := filepath.Join(dir, "config.yaml")
 	writeConfig := func(t *testing.T, path string, port int) []byte {
 		t.Helper()
-		data := []byte(fmt.Sprintf("port: %d\nauth-dir: %q\n", port, authDir))
+		data := []byte(fmt.Sprintf("port: %d\nauth-dir: %q\nserver: {server-id: 8237fe4a-1419-4a20-8b39-77dbc44168cc}\n", port, authDir))
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -104,8 +103,7 @@ func TestConfigDirectoryWatch(t *testing.T) {
 		}
 		// The callback precedes hash publication. Wait for reload completion before
 		// the next edit so it cannot be included in the previous reload's hash.
-		sum := sha256.Sum256(data)
-		wantHash := hex.EncodeToString(sum[:])
+		wantHash := config.ComputeSourceHash(data)
 		ticker := time.NewTicker(time.Millisecond)
 		defer ticker.Stop()
 		deadline := time.NewTimer(5 * time.Second)

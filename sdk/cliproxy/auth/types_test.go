@@ -2,8 +2,8 @@ package auth
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
+	"github.com/MoeForge/moego/base64"
 	"net/http"
 	"os"
 	"path/filepath"

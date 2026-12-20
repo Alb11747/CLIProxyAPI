@@ -14,7 +14,7 @@ func TestClaudeUsageUserAgent(t *testing.T) {
 	for _, tc := range []struct {
 		name, method, url, body, host, userAgent, provider, configured, want string
 	}{
-		{name: "default usage client", method: "GET", url: usageURL, provider: "claude", want: "claude-code/2.1.280"},
+		{name: "default usage client", method: "GET", url: usageURL, provider: "claude", want: "claude-code/2.1.351"},
 		{name: "configured version", method: "GET", url: usageURL, provider: "claude", configured: "claude-cli/2.1.293 (external, cli)", want: "claude-code/2.1.293"},
 		{name: "caller identity", method: "GET", url: usageURL, provider: "claude", userAgent: "custom-client", want: "custom-client"},
 		{name: "other credential", method: "GET", url: usageURL, provider: "codex"},

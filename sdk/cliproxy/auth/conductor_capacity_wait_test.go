@@ -225,7 +225,7 @@ func TestCodexCapacityWaitDoesNotDispatchFallbackAfterBudget(t *testing.T) {
 					_, err = m.Execute(ctx, []string{"codex"}, req, cliproxyexecutor.Options{})
 				}
 				if len(attempts) != 1 || !IsCodexCapacityDeferred(err) || SafeResponseHeaders(err).Get("Retry-After") != "301" {
-					t.Fatalf("expected one completed attempt and a typed 301s handback, got attempts=%v, error=%v", attempts, err)
+					t.Fatalf("expected one completed attempt and a typed 301s handback, got attempts=%v, deferred=%t, headers=%v, error=%v", attempts, IsCodexCapacityDeferred(err), SafeResponseHeaders(err), err)
 				}
 			})
 		})

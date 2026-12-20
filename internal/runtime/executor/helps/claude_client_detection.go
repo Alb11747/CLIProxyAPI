@@ -2,15 +2,15 @@ package helps
 
 import (
 	"bytes"
-	"encoding/json"
 	"net/http"
-	"regexp"
 	"sort"
 	"strings"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"github.com/tidwall/gjson"
 )
 
 const (
@@ -26,11 +26,7 @@ const (
 	claudeDefaultStainlessTimeout = "600"
 )
 
-var (
-	claudeCodeUserAgentPattern        = regexp.MustCompile(`(?i)^claude-cli/`)
-	claudeCodeUserAgentDetailsPattern = regexp.MustCompile(`(?i)^claude-cli/\S+\s+\(external,\s*([^,)]+)(?:,\s*agent-sdk/([^,)]+))?`)
-	claudeCodeNativeUserAgentPattern  = regexp.MustCompile(`(?i)^claude-cli/[0-9]+\.[0-9]+\.[0-9]+\s+\(external,\s*[^,)]+(?:,\s*agent-sdk/[0-9]+\.[0-9]+\.[0-9]+)?\)$`)
-)
+var claudeCodeUserAgentPattern = regexp.MustCompile(`(?i)^claude-cli/`)
 
 var claudeCodeSubclientByEntrypoint = map[string]string{
 	"cli":                       "claude-code-cli",
@@ -62,8 +58,9 @@ var claudeCodeSubclientByEntrypoint = map[string]string{
 }
 
 // Only product surfaces with verified 2.1.220+ wire behavior are eligible for
-// pass-through. Other first-party-looking entrypoints are cloaked until their
-// CPA-reachable request shape has been captured and reviewed.
+// pass-through by default. Other first-party-looking entrypoints are cloaked
+// until their CPA-reachable request shape has been captured and reviewed, or
+// until they are allowlisted in header-defaults.native-entrypoints.
 var nativeClaudeEntrypoints = map[string]bool{
 	"cli":     true,
 	"sdk-cli": true,
@@ -71,6 +68,36 @@ var nativeClaudeEntrypoints = map[string]bool{
 	// CLI 2.1.316 / Agent SDK 0.3.276 captured locally with T3's accurate entrypoint.
 	"t3-code":       true,
 	"claude-vscode": true,
+}
+
+func isNativeClaudeEntrypoint(entrypoint string, cfg *config.Config) bool {
+	entrypoint = strings.ToLower(strings.TrimSpace(entrypoint))
+	if entrypoint == "" {
+		return false
+	}
+	if nativeClaudeEntrypoints[entrypoint] {
+		return true
+	}
+	if cfg == nil {
+		return false
+	}
+	for _, candidate := range cfg.ClaudeHeaderDefaults.NativeEntrypoints {
+		if strings.EqualFold(strings.TrimSpace(candidate), entrypoint) {
+			return true
+		}
+	}
+	return false
+}
+
+func claudeSubclientForEntrypoint(entrypoint string, cfg *config.Config) string {
+	entrypoint = strings.ToLower(strings.TrimSpace(entrypoint))
+	if subclient := claudeCodeSubclientByEntrypoint[entrypoint]; subclient != "" {
+		return subclient
+	}
+	if isNativeClaudeEntrypoint(entrypoint, cfg) {
+		return "claude-code-" + entrypoint
+	}
+	return ""
 }
 
 type claudeCodeHelperShape uint8
@@ -139,26 +166,28 @@ type ClaudeCodeRequestDetection struct {
 // four strong signals; count_tokens omits metadata.user_id. A separate narrow
 // profile recognizes measured native Haiku helper requests that intentionally
 // omit claude-code-20250219. Unverified entrypoints (such as generic sdk-py)
-// remain unconfirmed by default and receive CLI cloaking unless cloak_mode is never.
+// remain unconfirmed by default and receive CLI cloaking unless cloak_mode is
+// never or the entrypoint is allowlisted in header-defaults.native-entrypoints.
 func DetectClaudeCodeRequest(headers http.Header, payload []byte, countTokens bool, configs ...*config.Config) ClaudeCodeRequestDetection {
 	var cfg *config.Config
 	if len(configs) > 0 {
 		cfg = configs[0]
 	}
-	userAgent := headerValue(headers, "User-Agent")
-	entrypoint, agentSDKVersion := parseClaudeCodeUserAgentDetails(userAgent)
+	userAgent, validUserAgent := parseClaudeCodeUserAgent(headerValue(headers, "User-Agent"))
+	entrypoint := userAgent.entrypoint
+	subclient := claudeSubclientForEntrypoint(entrypoint, cfg)
 	detection := ClaudeCodeRequestDetection{
-		XAppCLI:         headerValue(headers, "X-App") == "cli",
-		UserAgent:       plausibleClaudeCodeUserAgent(userAgent, cfg),
+		XAppCLI:         isNativeClaudeXApp(headerValue(headers, "X-App")),
+		UserAgent:       validUserAgent && plausibleNativeClaudeVersion(userAgent.version, entrypoint, cfg),
 		BetasPresent:    headerContainsClaudeCodeBeta(headers),
 		Entrypoint:      entrypoint,
-		Subclient:       claudeCodeSubclientByEntrypoint[entrypoint],
-		AgentSDKVersion: agentSDKVersion,
+		Subclient:       subclient,
+		AgentSDKVersion: userAgent.agentSDKVersion,
 	}
 
-	metadataUserID := gjson.GetBytes(payload, "metadata.user_id")
-	detection.MetadataUserID = metadataUserID.Exists() && metadataUserID.Type == gjson.String && isValidUserID(metadataUserID.String())
-	detection.NativeClient = nativeClaudeEntrypoints[entrypoint]
+	metadataUserID := ojson.GetBytesNoCopy(payload, "metadata.user_id")
+	detection.MetadataUserID = metadataUserID.Exists() && metadataUserID.Type == ojson.String && isValidUserID(metadataUserID.String())
+	detection.NativeClient = isNativeClaudeEntrypoint(entrypoint, cfg)
 	standardSignals := detection.XAppCLI && detection.UserAgent && detection.BetasPresent && (countTokens || detection.MetadataUserID)
 	// T3 has separately captured title/compaction profiles; other helpers stay restricted.
 	measuredHelperEntrypoint := entrypoint != "t3-code"
@@ -167,10 +196,145 @@ func DetectClaudeCodeRequest(headers http.Header, payload []byte, countTokens bo
 	detection.Confirmed = detection.StrongSignals && detection.NativeClient
 	detection.ConfirmedShape = detection.StrongSignals ||
 		(measuredHelperEntrypoint && !countTokens && detection.XAppCLI && detection.UserAgent && detection.MetadataUserID &&
-			claudeCodeSubclientByEntrypoint[entrypoint] != "" &&
+			subclient != "" &&
 			measuredClaudeCodeHaiku55HelperSessionMatches(headers, payload) &&
 			measuredClaudeCodeBillingAndIdentityMatch(payload, entrypoint))
 	return detection
+}
+
+func matchesMeasuredClaudeCodeT3Helper317(headers http.Header, payload []byte, cfg *config.Config) bool {
+	timeout := headerValue(headers, "X-Stainless-Timeout")
+	if (timeout != claudeDefaultStainlessTimeout && timeout != "3600") ||
+		!measuredClaudeCodeHelperTransportMatches(headers, cfg, timeout) ||
+		!measuredClaudeCodeHaiku55HelperSessionMatches(headers, payload) ||
+		!measuredClaudeCodeBillingAndIdentityMatch(payload, "t3-code") {
+		return false
+	}
+	beta := normalizedClaudeBetaHeader(headers)
+	if ojson.GetBytes(payload, "thinking").Exists() {
+		switch beta {
+		case "interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24":
+			return measuredClaudeCodeT3CompactionBody317(payload, true)
+		case "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,effort-2025-11-24",
+			"interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,tool-search-tool-2025-10-19,effort-2025-11-24":
+			return measuredClaudeCodeT3CompactionBody317(payload, false)
+		default:
+			return false
+		}
+	}
+	switch beta {
+	case "":
+		if ojson.GetBytes(payload, "model").String() != claudeCodeHelperModel {
+			return false
+		}
+	case "interleaved-thinking-2025-05-14,effort-2025-11-24",
+		"interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,effort-2025-11-24",
+		"interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,effort-2025-11-24,structured-outputs-2025-12-15",
+		"interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,structured-outputs-2025-12-15":
+	default:
+		return false
+	}
+	system := ojson.GetBytes(payload, "system")
+	if len(system.Array()) != 3 || !strings.HasPrefix(system.Get("2.text").String(), "You are naming a coding session so the user can pick it out of a long list of sessions.") {
+		return false
+	}
+	for _, block := range system.Array() {
+		if !claudeJSONObjectHasKeys([]byte(block.Raw), []string{"type", "text"}) || block.Get("type").String() != "text" {
+			return false
+		}
+	}
+	messages := ojson.GetBytes(payload, "messages")
+	content := messages.Get("0.content")
+	if !messages.IsArray() || len(messages.Array()) != 1 || messages.Get("0.role").String() != "user" ||
+		!content.IsArray() || len(content.Array()) != 1 || content.Get("0.type").String() != "text" ||
+		!strings.HasPrefix(content.Get("0.text").String(), "<session>\n") || !strings.Contains(content.Get("0.text").String(), "\n</session>\n\n") {
+		return false
+	}
+	if tools := ojson.GetBytes(payload, "tools"); !tools.IsArray() || len(tools.Array()) != 0 {
+		return false
+	}
+	if ojson.GetBytes(payload, "stream").Type != ojson.True {
+		return false
+	}
+	keys := []string{"model", "messages", "system", "tools", "metadata", "max_tokens"}
+	switch ojson.GetBytes(payload, "model").String() {
+	case "claude-haiku-5-5":
+		output := ojson.GetBytes(payload, "output_config")
+		if ojson.GetBytes(payload, "max_tokens").Raw != "128000" || output.Get("effort").String() != "medium" {
+			return false
+		}
+		if format := output.Get("format"); format.Exists() {
+			if !claudeJSONObjectHasKeys([]byte(output.Raw), []string{"effort", "format"}) ||
+				!measuredClaudeCodeHaiku55HelperBodyMatches(payload, "t3-code") {
+				return false
+			}
+		} else if !claudeJSONObjectHasKeys([]byte(output.Raw), []string{"effort"}) {
+			return false
+		}
+		keys = append(keys, "output_config", "stream")
+	case claudeCodeHelperModel:
+		if ojson.GetBytes(payload, "max_tokens").Raw != "32000" || ojson.GetBytes(payload, "temperature").Raw != "1" {
+			return false
+		}
+		keys = append(keys, "temperature", "stream")
+	default:
+		return false
+	}
+	return claudeJSONObjectHasKeys(payload, keys)
+}
+
+func measuredClaudeCodeT3CompactionBody317(payload []byte, withContextManagement bool) bool {
+	keys := []string{"model", "messages", "system", "tools", "metadata", "max_tokens", "thinking"}
+	if withContextManagement {
+		keys = append(keys, "context_management")
+		edit := ojson.GetBytes(payload, "context_management.edits")
+		if !edit.IsArray() || len(edit.Array()) != 1 || edit.Get("0.type").String() != "clear_thinking_20251015" || edit.Get("0.keep").String() != "all" {
+			return false
+		}
+	}
+	if !claudeJSONObjectHasKeys(payload, append(keys, "output_config", "stream")) ||
+		ojson.GetBytes(payload, "model").String() != "claude-haiku-5-5" || ojson.GetBytes(payload, "max_tokens").Raw != "128000" ||
+		ojson.GetBytes(payload, "stream").Type != ojson.True || !ojson.GetBytes(payload, "tools").IsArray() {
+		return false
+	}
+	thinking := ojson.GetBytes(payload, "thinking")
+	display := thinking.Get("display").String()
+	output := ojson.GetBytes(payload, "output_config")
+	if !claudeJSONObjectHasKeys([]byte(thinking.Raw), []string{"type", "display"}) || thinking.Get("type").String() != "adaptive" ||
+		(display != "summarized" && display != "omitted") ||
+		!claudeJSONObjectHasKeys([]byte(output.Raw), []string{"effort"}) || output.Get("effort").String() != "medium" {
+		return false
+	}
+	messages := ojson.GetBytes(payload, "messages")
+	if !messages.IsArray() || len(messages.Array()) < 3 {
+		return false
+	}
+	last := messages.Array()[len(messages.Array())-1]
+	content := last.Get("content")
+	if content.IsArray() {
+		block := content.Get("0")
+		blockKeys := []string{"type", "text"}
+		if block.Get("cache_control").Exists() {
+			blockKeys = append(blockKeys, "cache_control")
+		}
+		if len(content.Array()) != 1 || block.Get("type").String() != "text" ||
+			!claudeJSONObjectHasKeys([]byte(block.Raw), blockKeys) {
+			return false
+		}
+		content = block.Get("text")
+	}
+	return last.Get("role").String() == "user" && content.Type == ojson.String &&
+		strings.HasPrefix(content.String(), "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n") &&
+		strings.Contains(content.String(), "Your task is to create a detailed summary") &&
+		strings.Contains(content.String(), "<analysis> block followed by a <summary> block.")
+}
+func isNativeClaudeXApp(value string) bool {
+	switch value {
+	case "cli", "cli-bg":
+		return true
+	default:
+		return false
+	}
 }
 
 func claudeCodeHelperBetaProfile(redactThinking bool, trailing ...string) string {
@@ -202,8 +366,8 @@ func matchesMeasuredClaudeCodeHelperProfile(
 		return false
 	}
 
-	if detection.Entrypoint == "t3-code" {
-		return matchesMeasuredClaudeCodeT3Helper317(headers, payload, cfg)
+	if detection.Entrypoint == "t3-code" && matchesMeasuredClaudeCodeT3Helper317(headers, payload, cfg) {
+		return true
 	}
 	if detection.Entrypoint == "cli" {
 		shape := measuredClaudeCodeHelperBetaProfiles[normalizedClaudeBetaHeader(headers)]
@@ -223,7 +387,7 @@ func matchesMeasuredClaudeCodeHaiku55HelperProfile(
 	detection ClaudeCodeRequestDetection,
 	cfg *config.Config,
 ) bool {
-	if !detection.NativeClient || gjson.GetBytes(payload, "model").String() != "claude-haiku-5-5" {
+	if !detection.NativeClient || ojson.GetBytesNoCopy(payload, "model").String() != "claude-haiku-5-5" {
 		return false
 	}
 	if !measuredClaudeCodeHaiku55HelperHeadersMatch(headers, cfg) {
@@ -242,8 +406,7 @@ func measuredClaudeCodeHaiku55HelperHeadersMatch(headers http.Header, cfg *confi
 	betaHeader := normalizedClaudeBetaHeader(headers)
 	return strings.Contains(betaHeader, "interleaved-thinking-2025-05-14") &&
 		strings.Contains(betaHeader, "thinking-token-count-2026-05-13") &&
-		strings.Contains(betaHeader, "context-management-2025-06-27") &&
-		strings.Contains(betaHeader, "prompt-caching-scope-2026-01-05")
+		strings.Contains(betaHeader, "context-management-2025-06-27")
 }
 
 func measuredClaudeCodeHelperTransportMatches(headers http.Header, cfg *config.Config, timeout string) bool {
@@ -292,151 +455,32 @@ func measuredClaudeCodeHelperTransportMatches(headers http.Header, cfg *config.C
 	return true
 }
 
-// Official 2.1.317 omits claude-code-20250219 on Haiku title/compaction requests.
-// Keep these captures separate from older helper shapes and unknown workloads.
-func matchesMeasuredClaudeCodeT3Helper317(headers http.Header, payload []byte, cfg *config.Config) bool {
-	timeout := headerValue(headers, "X-Stainless-Timeout")
-	if (timeout != claudeDefaultStainlessTimeout && timeout != "3600") ||
-		!measuredClaudeCodeHelperTransportMatches(headers, cfg, timeout) ||
-		!measuredClaudeCodeHaiku55HelperSessionMatches(headers, payload) ||
-		!measuredClaudeCodeBillingAndIdentityMatch(payload, "t3-code") {
-		return false
-	}
-	beta := normalizedClaudeBetaHeader(headers)
-	if gjson.GetBytes(payload, "thinking").Exists() {
-		switch beta {
-		case "interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24":
-			return measuredClaudeCodeT3CompactionBody317(payload, true)
-		case "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,effort-2025-11-24",
-			"interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,tool-search-tool-2025-10-19,effort-2025-11-24":
-			return measuredClaudeCodeT3CompactionBody317(payload, false)
-		default:
-			return false
-		}
-	}
-	switch beta {
-	case "":
-		if gjson.GetBytes(payload, "model").String() != claudeCodeHelperModel {
-			return false
-		}
-	case "interleaved-thinking-2025-05-14,effort-2025-11-24",
-		"interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,effort-2025-11-24",
-		"interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,effort-2025-11-24,structured-outputs-2025-12-15",
-		"interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,structured-outputs-2025-12-15":
-	default:
-		return false
-	}
-	system := gjson.GetBytes(payload, "system")
-	if len(system.Array()) != 3 || !strings.HasPrefix(system.Get("2.text").String(), "You are naming a coding session so the user can pick it out of a long list of sessions.") {
-		return false
-	}
-	for _, block := range system.Array() {
-		if !claudeJSONObjectHasKeys([]byte(block.Raw), []string{"type", "text"}) || block.Get("type").String() != "text" {
-			return false
-		}
-	}
-	messages := gjson.GetBytes(payload, "messages")
-	content := messages.Get("0.content")
-	if !messages.IsArray() || len(messages.Array()) != 1 || messages.Get("0.role").String() != "user" ||
-		!content.IsArray() || len(content.Array()) != 1 || content.Get("0.type").String() != "text" ||
-		!strings.HasPrefix(content.Get("0.text").String(), "<session>\n") || !strings.Contains(content.Get("0.text").String(), "\n</session>\n\n") {
-		return false
-	}
-	if tools := gjson.GetBytes(payload, "tools"); !tools.IsArray() || len(tools.Array()) != 0 {
-		return false
-	}
-	if gjson.GetBytes(payload, "stream").Type != gjson.True {
-		return false
-	}
-	keys := []string{"model", "messages", "system", "tools", "metadata", "max_tokens"}
-	switch gjson.GetBytes(payload, "model").String() {
-	case "claude-haiku-5-5":
-		output := gjson.GetBytes(payload, "output_config")
-		if gjson.GetBytes(payload, "max_tokens").Raw != "128000" || output.Get("effort").String() != "medium" {
-			return false
-		}
-		if format := output.Get("format"); format.Exists() {
-			if !claudeJSONObjectHasKeys([]byte(output.Raw), []string{"effort", "format"}) ||
-				!measuredClaudeCodeHaiku55HelperBodyMatches(payload, "t3-code") {
-				return false
-			}
-		} else if !claudeJSONObjectHasKeys([]byte(output.Raw), []string{"effort"}) {
-			return false
-		}
-		keys = append(keys, "output_config", "stream")
-	case claudeCodeHelperModel:
-		if gjson.GetBytes(payload, "max_tokens").Raw != "32000" || gjson.GetBytes(payload, "temperature").Raw != "1" {
-			return false
-		}
-		keys = append(keys, "temperature", "stream")
-	default:
-		return false
-	}
-	return claudeJSONObjectHasKeys(payload, keys)
-}
-
-func measuredClaudeCodeT3CompactionBody317(payload []byte, withContextManagement bool) bool {
-	keys := []string{"model", "messages", "system", "tools", "metadata", "max_tokens", "thinking"}
-	if withContextManagement {
-		keys = append(keys, "context_management")
-		edit := gjson.GetBytes(payload, "context_management.edits")
-		if !edit.IsArray() || len(edit.Array()) != 1 || edit.Get("0.type").String() != "clear_thinking_20251015" || edit.Get("0.keep").String() != "all" {
-			return false
-		}
-	}
-	if !claudeJSONObjectHasKeys(payload, append(keys, "output_config", "stream")) ||
-		gjson.GetBytes(payload, "model").String() != "claude-haiku-5-5" || gjson.GetBytes(payload, "max_tokens").Raw != "128000" ||
-		gjson.GetBytes(payload, "stream").Type != gjson.True || !gjson.GetBytes(payload, "tools").IsArray() {
-		return false
-	}
-	thinking := gjson.GetBytes(payload, "thinking")
-	display := thinking.Get("display").String()
-	output := gjson.GetBytes(payload, "output_config")
-	if !claudeJSONObjectHasKeys([]byte(thinking.Raw), []string{"type", "display"}) || thinking.Get("type").String() != "adaptive" ||
-		(display != "summarized" && display != "omitted") ||
-		!claudeJSONObjectHasKeys([]byte(output.Raw), []string{"effort"}) || output.Get("effort").String() != "medium" {
-		return false
-	}
-	messages := gjson.GetBytes(payload, "messages")
-	if !messages.IsArray() || len(messages.Array()) < 3 {
-		return false
-	}
-	last := messages.Array()[len(messages.Array())-1]
-	content := last.Get("content")
-	if content.IsArray() {
-		block := content.Get("0")
-		blockKeys := []string{"type", "text"}
-		if block.Get("cache_control").Exists() {
-			blockKeys = append(blockKeys, "cache_control")
-		}
-		if len(content.Array()) != 1 || block.Get("type").String() != "text" ||
-			!claudeJSONObjectHasKeys([]byte(block.Raw), blockKeys) {
-			return false
-		}
-		content = block.Get("text")
-	}
-	return last.Get("role").String() == "user" && content.Type == gjson.String &&
-		strings.HasPrefix(content.String(), "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n") &&
-		strings.Contains(content.String(), "Your task is to create a detailed summary") &&
-		strings.Contains(content.String(), "<analysis> block followed by a <summary> block.")
-}
-
 func measuredClaudeCodeHaiku55HelperSessionMatches(headers http.Header, payload []byte) bool {
-	metadata := gjson.GetBytes(payload, "metadata")
+	metadata := ojson.GetBytesNoCopy(payload, "metadata")
 	if !metadata.IsObject() || !claudeJSONObjectHasKeys([]byte(metadata.Raw), []string{"user_id"}) {
 		return false
 	}
 	userID := metadata.Get("user_id")
-	if userID.Type != gjson.String || !isValidUserID(userID.String()) {
+	if userID.Type != ojson.String || !isValidUserID(userID.String()) {
 		return false
 	}
 	var identityMap map[string]json.RawMessage
 	if errUnmarshal := json.Unmarshal([]byte(userID.String()), &identityMap); errUnmarshal != nil {
 		return false
 	}
-	for key := range identityMap {
+	for key, raw := range identityMap {
 		switch key {
-		case "device_id", "account_uuid", "session_id", "parent_session_id":
+		case "device_id", "account_uuid", "session_id", "parent_session_id", "cc_entrypoint":
+			if key == "cc_entrypoint" {
+				var entrypoint string
+				if errUnmarshal := json.Unmarshal(raw, &entrypoint); errUnmarshal != nil || entrypoint == "" {
+					return false
+				}
+				uaEntrypoint, _ := parseClaudeCodeUserAgentDetails(headerValue(headers, "User-Agent"))
+				if entrypoint != uaEntrypoint {
+					return false
+				}
+			}
 		default:
 			return false
 		}
@@ -444,33 +488,33 @@ func measuredClaudeCodeHaiku55HelperSessionMatches(headers http.Header, payload 
 	if len(identityMap) < 3 {
 		return false
 	}
-	return headerValue(headers, ClaudeCodeSessionHeader) == gjson.GetBytes([]byte(userID.String()), "session_id").String()
+	return headerValue(headers, ClaudeCodeSessionHeader) == ojson.GetBytesNoCopy([]byte(userID.String()), "session_id").String()
 }
 
 func measuredClaudeCodeHaiku55HelperBodyMatches(payload []byte, entrypoint string) bool {
-	if gjson.GetBytes(payload, "max_tokens").Type != gjson.Number {
+	if ojson.GetBytesNoCopy(payload, "max_tokens").Type != ojson.Number {
 		return false
 	}
-	messages := gjson.GetBytes(payload, "messages")
+	messages := ojson.GetBytesNoCopy(payload, "messages")
 	if !messages.IsArray() || len(messages.Array()) != 1 || messages.Get("0.role").String() != "user" {
 		return false
 	}
 	if !measuredClaudeCodeBillingAndIdentityMatch(payload, entrypoint) {
 		return false
 	}
-	tools := gjson.GetBytes(payload, "tools")
+	tools := ojson.GetBytesNoCopy(payload, "tools")
 	if !tools.IsArray() {
 		return false
 	}
 	toolItems := tools.Array()
 	if len(toolItems) == 0 {
-		format := gjson.GetBytes(payload, "output_config.format")
+		format := ojson.GetBytesNoCopy(payload, "output_config.format")
 		required := format.Get("schema.required")
 		return format.Get("type").String() == "json_schema" &&
 			format.Get("schema.type").String() == "object" &&
 			format.Get("schema.properties.title.type").String() == "string" &&
 			required.IsArray() && len(required.Array()) == 1 && required.Get("0").String() == "title" &&
-			format.Get("schema.additionalProperties").Type == gjson.False
+			format.Get("schema.additionalProperties").Type == ojson.False
 	}
 	if len(toolItems) == 1 {
 		return toolItems[0].Get("name").String() == "web_search" &&
@@ -480,7 +524,7 @@ func measuredClaudeCodeHaiku55HelperBodyMatches(payload []byte, entrypoint strin
 }
 
 func measuredClaudeCodeBillingAndIdentityMatch(payload []byte, entrypoint string) bool {
-	system := gjson.GetBytes(payload, "system")
+	system := ojson.GetBytesNoCopy(payload, "system")
 	if !system.IsArray() || len(system.Array()) < 2 {
 		return false
 	}
@@ -579,7 +623,9 @@ func measuredClaudeCodeHelperHeadersMatch(headers http.Header, cfg *config.Confi
 		candidate.version = version
 		candidate.hasVersion = true
 	}
-	if !meetsClaudeDeviceProfileBaseline(candidate, profile) {
+	if candidate.PackageVersion != profile.PackageVersion ||
+		candidate.RuntimeVersion != profile.RuntimeVersion ||
+		!plausibleClaudeCodeVersion(candidate.version, cfg) {
 		return false
 	}
 	// Claude Code 2.1.258 (@anthropic-ai/sdk 0.112.1), measured 2026-09-02 on the
@@ -603,12 +649,12 @@ func measuredClaudeCodeHelperHeadersMatch(headers http.Header, cfg *config.Confi
 }
 
 func measuredClaudeCodeHelperSessionMatches(headers http.Header, payload []byte) bool {
-	metadata := gjson.GetBytes(payload, "metadata")
+	metadata := ojson.GetBytesNoCopy(payload, "metadata")
 	if !metadata.IsObject() || !claudeJSONObjectHasKeys([]byte(metadata.Raw), []string{"user_id"}) {
 		return false
 	}
 	userID := metadata.Get("user_id")
-	if userID.Type != gjson.String || !isValidUserID(userID.String()) {
+	if userID.Type != ojson.String || !isValidUserID(userID.String()) {
 		return false
 	}
 	// The native metadata builder is
@@ -617,11 +663,19 @@ func measuredClaudeCodeHelperSessionMatches(headers http.Header, payload []byte)
 	// optional trailing key for sub-agent and forked sessions. Rejecting it would
 	// cloak the helper requests those sessions issue.
 	identityRaw := []byte(userID.String())
+	if identityEntrypoint := ojson.GetBytesNoCopy(identityRaw, "cc_entrypoint"); identityEntrypoint.Exists() {
+		uaEntrypoint, _ := parseClaudeCodeUserAgentDetails(headerValue(headers, "User-Agent"))
+		if identityEntrypoint.Type != ojson.String || identityEntrypoint.String() == "" || identityEntrypoint.String() != uaEntrypoint {
+			return false
+		}
+	}
 	if !claudeJSONObjectHasKeys(identityRaw, []string{"device_id", "account_uuid", "session_id"}) &&
-		!claudeJSONObjectHasKeys(identityRaw, []string{"device_id", "account_uuid", "session_id", "parent_session_id"}) {
+		!claudeJSONObjectHasKeys(identityRaw, []string{"device_id", "account_uuid", "session_id", "parent_session_id"}) &&
+		!claudeJSONObjectHasKeys(identityRaw, []string{"device_id", "account_uuid", "session_id", "cc_entrypoint"}) &&
+		!claudeJSONObjectHasKeys(identityRaw, []string{"device_id", "account_uuid", "session_id", "parent_session_id", "cc_entrypoint"}) {
 		return false
 	}
-	return headerValue(headers, ClaudeCodeSessionHeader) == gjson.GetBytes(identityRaw, "session_id").String()
+	return headerValue(headers, ClaudeCodeSessionHeader) == ojson.GetBytesNoCopy(identityRaw, "session_id").String()
 }
 
 func measuredClaudeCodeHelperBodyShape(payload []byte) claudeCodeHelperShape {
@@ -642,12 +696,12 @@ func measuredClaudeCodeHelperBodyShape(payload []byte) claudeCodeHelperShape {
 		return claudeCodeHelperShapeNone
 	}
 
-	maxTokens := gjson.GetBytes(payload, "max_tokens")
-	if gjson.GetBytes(payload, "model").String() != claudeCodeHelperModel ||
-		maxTokens.Type != gjson.Number {
+	maxTokens := ojson.GetBytesNoCopy(payload, "max_tokens")
+	if ojson.GetBytesNoCopy(payload, "model").String() != claudeCodeHelperModel ||
+		maxTokens.Type != ojson.Number {
 		return claudeCodeHelperShapeNone
 	}
-	messages := gjson.GetBytes(payload, "messages")
+	messages := ojson.GetBytesNoCopy(payload, "messages")
 	if !messages.IsArray() || len(messages.Array()) != 1 {
 		return claudeCodeHelperShapeNone
 	}
@@ -658,18 +712,18 @@ func measuredClaudeCodeHelperBodyShape(payload []byte) claudeCodeHelperShape {
 	}
 
 	if shape == claudeCodeHelperShapeMinimal {
-		if maxTokens.Raw != "1" || message.Get("content").Type != gjson.String {
+		if maxTokens.Raw != "1" || message.Get("content").Type != ojson.String {
 			return claudeCodeHelperShapeNone
 		}
 		return shape
 	}
 
 	if isTitle280 {
-		outputConfig := gjson.GetBytes(payload, "output_config")
+		outputConfig := ojson.GetBytesNoCopy(payload, "output_config")
 		format := outputConfig.Get("format")
 		schema := format.Get("schema")
 		if maxTokens.Raw != "80" ||
-			message.Get("content").Type != gjson.String ||
+			message.Get("content").Type != ojson.String ||
 			!claudeJSONObjectHasKeys([]byte(outputConfig.Raw), []string{"format"}) ||
 			!claudeJSONObjectHasKeys([]byte(format.Raw), []string{"type", "schema"}) ||
 			format.Get("type").String() != "json_schema" ||
@@ -689,14 +743,14 @@ func measuredClaudeCodeHelperBodyShape(payload []byte) claudeCodeHelperShape {
 		contentBlock.Get("type").String() != "text" {
 		return claudeCodeHelperShapeNone
 	}
-	if !measuredClaudeCodeHelperSystemMatches(gjson.GetBytes(payload, "system")) {
+	if !measuredClaudeCodeHelperSystemMatches(ojson.GetBytesNoCopy(payload, "system")) {
 		return claudeCodeHelperShapeNone
 	}
-	if tools := gjson.GetBytes(payload, "tools"); !tools.IsArray() || len(tools.Array()) != 0 {
+	if tools := ojson.GetBytesNoCopy(payload, "tools"); !tools.IsArray() || len(tools.Array()) != 0 {
 		return claudeCodeHelperShapeNone
 	}
-	thinking := gjson.GetBytes(payload, "thinking")
-	outputConfig := gjson.GetBytes(payload, "output_config")
+	thinking := ojson.GetBytesNoCopy(payload, "thinking")
+	outputConfig := ojson.GetBytesNoCopy(payload, "output_config")
 	if !claudeJSONObjectHasKeys([]byte(thinking.Raw), []string{"type"}) ||
 		thinking.Get("type").String() != "disabled" {
 		return claudeCodeHelperShapeNone
@@ -716,19 +770,19 @@ func measuredClaudeCodeHelperBodyShape(payload []byte) claudeCodeHelperShape {
 		!claudeJSONObjectHasKeys([]byte(titleProperty.Raw), []string{"type"}) ||
 		titleProperty.Get("type").String() != "string" ||
 		!required.IsArray() || len(required.Array()) != 1 || required.Get("0").String() != "title" ||
-		additionalProperties.Type != gjson.False {
+		additionalProperties.Type != ojson.False {
 		return claudeCodeHelperShapeNone
 	}
-	temperature := gjson.GetBytes(payload, "temperature")
+	temperature := ojson.GetBytesNoCopy(payload, "temperature")
 	if maxTokens.Raw != "32000" ||
 		temperature.Raw != "1" ||
-		gjson.GetBytes(payload, "stream").Type != gjson.True {
+		ojson.GetBytesNoCopy(payload, "stream").Type != ojson.True {
 		return claudeCodeHelperShapeNone
 	}
 	return shape
 }
 
-func measuredClaudeCodeHelperSystemMatches(system gjson.Result) bool {
+func measuredClaudeCodeHelperSystemMatches(system ojson.Result) bool {
 	if !system.IsArray() || len(system.Array()) != 3 {
 		return false
 	}
@@ -801,26 +855,29 @@ func IsClaudeCodeUserAgent(userAgent string) bool {
 }
 
 func plausibleClaudeCodeUserAgent(userAgent string, cfg *config.Config) bool {
-	userAgent = strings.TrimSpace(userAgent)
-	if !claudeCodeUserAgentPattern.MatchString(userAgent) || !claudeCodeNativeUserAgentPattern.MatchString(userAgent) {
+	parsed, ok := parseClaudeCodeUserAgent(userAgent)
+	entrypoint, _ := parseClaudeCodeUserAgentDetails(userAgent)
+	return ok && plausibleNativeClaudeVersion(parsed.version, entrypoint, cfg)
+}
+
+// Keep the measured T3 title and compaction clients independent of newer default CLI profiles.
+func plausibleNativeClaudeVersion(v claudeCLIVersion, entrypoint string, cfg *config.Config) bool {
+	return plausibleClaudeCodeVersion(v, cfg) || (entrypoint == "t3-code" && v.major == 2 && v.minor == 1 && (v.patch == 316 || v.patch == 317))
+}
+func plausibleClaudeCodeVersion(candidate claudeCLIVersion, cfg *config.Config) bool {
+	baseline, okBaseline := parseClaudeCLIVersion(defaultClaudeDeviceProfile(cfg).UserAgent)
+	if !okBaseline {
 		return false
 	}
-	candidate, okCandidate := parseClaudeCLIVersion(userAgent)
-	baseline, okBaseline := parseClaudeCLIVersion(defaultClaudeDeviceProfile(cfg).UserAgent)
-	// Patch releases (>= baseline.patch) within the release line preserve native passthrough.
-	return okCandidate && okBaseline && plausibleClaudeCLIVersion(candidate, baseline)
+	if baseline == (claudeCLIVersion{major: 2, minor: 1, patch: 351}) {
+		baseline.patch = 321
+	}
+	return plausibleClaudeCLIVersion(candidate, baseline)
 }
 
 func parseClaudeCodeUserAgentDetails(userAgent string) (entrypoint, agentSDKVersion string) {
-	matches := claudeCodeUserAgentDetailsPattern.FindStringSubmatch(strings.TrimSpace(userAgent))
-	if len(matches) < 2 {
-		return "", ""
-	}
-	entrypoint = strings.ToLower(strings.TrimSpace(matches[1]))
-	if len(matches) >= 3 {
-		agentSDKVersion = strings.TrimSpace(matches[2])
-	}
-	return entrypoint, agentSDKVersion
+	parsed, _ := parseClaudeCodeUserAgent(userAgent)
+	return parsed.entrypoint, parsed.agentSDKVersion
 }
 
 func headerValue(headers http.Header, name string) string {

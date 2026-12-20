@@ -25,10 +25,15 @@ func codexPooledCooldownMessage(msg *interfaces.ErrorMessage) *interfaces.ErrorM
 		message = responsesStreamErrorText(msg, msg.StatusCode)
 	}
 	// This object contains only strings and a trusted integer, so marshaling cannot fail.
+	delay := coreauth.SafeResponseHeaders(msg.Error).Get("Retry-After")
+	if delay == "" {
+		delay = "0"
+	}
 	body, _ := json.Marshal(map[string]any{"error": map[string]any{
-		"type":      "usage_limit_reached",
-		"message":   message,
-		"resets_at": json.Number(headers.Get("X-Codex-Primary-Reset-At")),
+		"type": "usage_limit_reached", "code": "model_cooldown", "reset_seconds": json.Number(delay),
+		"message":           message,
+		"resets_at":         json.Number(headers.Get("X-Codex-Primary-Reset-At")),
+		"resets_in_seconds": json.Number(delay),
 	}})
 	native := *msg
 	native.Error = &responsesStreamSanitizedError{message: string(body), cause: msg.Error}

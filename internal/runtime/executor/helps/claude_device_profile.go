@@ -4,30 +4,26 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 const (
-	defaultClaudeFingerprintUserAgent      = "claude-cli/2.1.280 (external, cli)"
-	defaultClaudeFingerprintPackageVersion = "0.112.1"
-	defaultClaudeFingerprintRuntimeVersion = "v26.3.0"
-	defaultClaudeFingerprintOS             = "MacOS"
-	defaultClaudeFingerprintArch           = "arm64"
-	claudeDeviceProfileTTL                 = 7 * 24 * time.Hour
-	claudeDeviceProfileLockTTL             = 5 * time.Second
-	claudeDeviceProfileCleanupPeriod       = time.Hour
+	claudeDeviceProfileTTL           = 7 * 24 * time.Hour
+	claudeDeviceProfileLockTTL       = 5 * time.Second
+	claudeDeviceProfileCleanupPeriod = time.Hour
 )
 
 var (
@@ -91,6 +87,31 @@ type ClaudeDeviceProfile struct {
 	hasVersion     bool
 }
 
+// Entrypoint returns the Claude Code entrypoint represented by the profile.
+func (p ClaudeDeviceProfile) Entrypoint() string {
+	entrypoint, _ := parseClaudeCodeUserAgentDetails(p.UserAgent)
+	return entrypoint
+}
+
+// Version returns the semantic version string (e.g. "2.1.351") from the profile's User-Agent.
+func ParseClaudeCodeVersion(userAgent string) (int, bool) {
+	version, ok := parseClaudeCodeUserAgent(userAgent)
+	if !ok || version.version.major != 2 || version.version.minor != 1 {
+		return 0, false
+	}
+	return version.version.patch, true
+}
+
+func (p ClaudeDeviceProfile) Version() string {
+	if p.hasVersion {
+		return strconv.Itoa(p.version.major) + "." + strconv.Itoa(p.version.minor) + "." + strconv.Itoa(p.version.patch)
+	}
+	if version, ok := parseClaudeCLIVersion(p.UserAgent); ok {
+		return strconv.Itoa(version.major) + "." + strconv.Itoa(version.minor) + "." + strconv.Itoa(version.patch)
+	}
+	return ""
+}
+
 type claudeDeviceProfileCacheEntry struct {
 	profile ClaudeDeviceProfile
 	expire  time.Time
@@ -138,18 +159,44 @@ func defaultClaudeDeviceProfile(cfg *config.Config) ClaudeDeviceProfile {
 		hd = cfg.ClaudeHeaderDefaults
 	}
 
+	baseline := registry.GetClaudeCodeProfile()
+	if cfg != nil && cfg.ClaudeProfileSnapshot != nil {
+		baseline.UserAgent = cfg.ClaudeProfileSnapshot.UserAgent
+		baseline.PackageVersion = cfg.ClaudeProfileSnapshot.PackageVersion
+		baseline.RuntimeVersion = cfg.ClaudeProfileSnapshot.RuntimeVersion
+		baseline.OS = cfg.ClaudeProfileSnapshot.OS
+		baseline.Arch = cfg.ClaudeProfileSnapshot.Arch
+	}
 	profile := ClaudeDeviceProfile{
-		UserAgent:      hdrDefault(hd.UserAgent, defaultClaudeFingerprintUserAgent),
-		PackageVersion: hdrDefault(hd.PackageVersion, defaultClaudeFingerprintPackageVersion),
-		RuntimeVersion: hdrDefault(hd.RuntimeVersion, defaultClaudeFingerprintRuntimeVersion),
-		OS:             hdrDefault(hd.OS, defaultClaudeFingerprintOS),
-		Arch:           hdrDefault(hd.Arch, defaultClaudeFingerprintArch),
+		UserAgent:      hdrDefault(hd.UserAgent, baseline.UserAgent),
+		PackageVersion: hdrDefault(hd.PackageVersion, baseline.PackageVersion),
+		RuntimeVersion: hdrDefault(hd.RuntimeVersion, baseline.RuntimeVersion),
+		OS:             hdrDefault(hd.OS, baseline.OS),
+		Arch:           hdrDefault(hd.Arch, baseline.Arch),
 	}
 	if version, ok := parseClaudeCLIVersion(profile.UserAgent); ok {
 		profile.version = version
 		profile.hasVersion = true
 	}
 	return profile
+}
+
+// SnapshotClaudeProfileConfig keeps billing metadata, detection and headers on
+// the same baseline even if the catalog refreshes while a request is built.
+func SnapshotClaudeProfileConfig(cfg *config.Config) *config.Config {
+	if cfg != nil && cfg.ClaudeProfileSnapshot != nil {
+		return cfg
+	}
+	snapshot := config.Config{}
+	if cfg != nil {
+		snapshot = *cfg
+	}
+	baseline := registry.GetClaudeCodeProfile()
+	snapshot.ClaudeProfileSnapshot = &config.ClaudeHeaderDefaults{
+		UserAgent: baseline.UserAgent, PackageVersion: baseline.PackageVersion,
+		RuntimeVersion: baseline.RuntimeVersion, OS: baseline.OS, Arch: baseline.Arch,
+	}
+	return &snapshot
 }
 
 // mapStainlessOS maps runtime.GOOS to Stainless SDK OS names.
@@ -279,6 +326,23 @@ func meetsClaudeDeviceProfileBaseline(candidate, baseline ClaudeDeviceProfile) b
 		candidate.RuntimeVersion == baseline.RuntimeVersion
 }
 
+func plausibleClaudeDeviceProfileBaseline(candidate, baseline ClaudeDeviceProfile) bool {
+	if candidate.UserAgent == "" || !candidate.hasVersion || baseline.UserAgent == "" || !baseline.hasVersion {
+		return false
+	}
+	floor := baseline.version
+	entrypoint, _ := parseClaudeCodeUserAgentDetails(candidate.UserAgent)
+	if entrypoint != "cli" && !meetsClaudeDeviceProfileBaseline(candidate, baseline) {
+		return false
+	}
+	if floor == (claudeCLIVersion{major: 2, minor: 1, patch: 351}) {
+		floor.patch = 321
+	}
+	return plausibleClaudeCLIVersion(candidate.version, floor) &&
+		candidate.PackageVersion == baseline.PackageVersion &&
+		candidate.RuntimeVersion == baseline.RuntimeVersion
+}
+
 func pinClaudeDeviceProfilePlatform(profile, baseline ClaudeDeviceProfile) ClaudeDeviceProfile {
 	profile.OS = baseline.OS
 	profile.Arch = baseline.Arch
@@ -290,7 +354,20 @@ func pinClaudeDeviceProfilePlatform(profile, baseline ClaudeDeviceProfile) Claud
 func normalizeClaudeDeviceProfile(profile, baseline ClaudeDeviceProfile) ClaudeDeviceProfile {
 	profile = pinClaudeDeviceProfilePlatform(profile, baseline)
 	if !meetsClaudeDeviceProfileBaseline(profile, baseline) {
-		profile.UserAgent = baseline.UserAgent
+		baselineUA, validBaselineUA := parseClaudeCodeUserAgent(baseline.UserAgent)
+		profileUA, validProfileUA := parseClaudeCodeUserAgent(profile.UserAgent)
+		if validBaselineUA && validProfileUA {
+			userAgent := baselineUA.profileUserAgent
+			if profileUA.entrypoint != "" && profileUA.entrypoint != baselineUA.entrypoint {
+				userAgent = ClaudeUserAgentWithEntrypoint(userAgent, profileUA.entrypoint)
+			}
+			if profileUA.agentSDKVersion != "" && baselineUA.agentSDKVersion == "" {
+				userAgent = strings.TrimSuffix(userAgent, ")") + ",agent-sdk/" + profileUA.agentSDKVersion + ")"
+			}
+			profile.UserAgent = userAgent
+		} else {
+			profile.UserAgent = baseline.UserAgent
+		}
 		profile.PackageVersion = baseline.PackageVersion
 		profile.RuntimeVersion = baseline.RuntimeVersion
 		profile.version = baseline.version
@@ -304,9 +381,8 @@ func extractClaudeDeviceProfile(headers http.Header, cfg *config.Config) (Claude
 		return ClaudeDeviceProfile{}, false
 	}
 
-	userAgent := strings.TrimSpace(headers.Get("User-Agent"))
-	version, ok := parseClaudeCLIVersion(userAgent)
-	if !ok || !claudeCodeNativeUserAgentPattern.MatchString(userAgent) {
+	userAgent, ok := parseClaudeCodeUserAgent(HeaderValueCaseInsensitive(headers, "User-Agent"))
+	if !ok {
 		return ClaudeDeviceProfile{}, false
 	}
 
@@ -320,12 +396,12 @@ func extractClaudeDeviceProfile(headers http.Header, cfg *config.Config) (Claude
 		runtimeVersion = baseline.RuntimeVersion
 	}
 	profile := ClaudeDeviceProfile{
-		UserAgent:      userAgent,
+		UserAgent:      userAgent.profileUserAgent,
 		PackageVersion: packageVersion,
 		RuntimeVersion: runtimeVersion,
 		OS:             firstNonEmptyHeader(headers, "X-Stainless-Os", baseline.OS),
 		Arch:           firstNonEmptyHeader(headers, "X-Stainless-Arch", baseline.Arch),
-		version:        version,
+		version:        userAgent.version,
 		hasVersion:     true,
 	}
 	return profile, true
@@ -335,7 +411,7 @@ func firstNonEmptyHeader(headers http.Header, name, fallback string) string {
 	if headers == nil {
 		return fallback
 	}
-	if value := strings.TrimSpace(headers.Get(name)); value != "" {
+	if value := strings.TrimSpace(HeaderValueCaseInsensitive(headers, name)); value != "" {
 		return value
 	}
 	return fallback
@@ -355,36 +431,40 @@ func claudeDeviceProfileScopeKey(auth *cliproxyauth.Auth, apiKey string) string 
 // claudeDeviceProfileSubclientScope keeps first-party clients with distinct
 // wire identities from replacing one another in a credential's stabilized
 // profile. The CLI retains the legacy base scope for cache compatibility.
-func claudeDeviceProfileSubclientScope(profile ClaudeDeviceProfile) string {
+func claudeDeviceProfileSubclientScope(profile ClaudeDeviceProfile, configs ...*config.Config) string {
+	var cfg *config.Config
+	if len(configs) > 0 {
+		cfg = configs[0]
+	}
 	entrypoint, _ := parseClaudeCodeUserAgentDetails(profile.UserAgent)
 	if entrypoint == "" || entrypoint == "cli" {
 		return ""
 	}
-	if nativeClaudeEntrypoints[entrypoint] {
+	if isNativeClaudeEntrypoint(entrypoint, cfg) {
 		return entrypoint
 	}
 	return "other"
 }
 
-func claudeDeviceProfileScopedKey(auth *cliproxyauth.Auth, apiKey string, profile ClaudeDeviceProfile) string {
+func claudeDeviceProfileScopedKey(auth *cliproxyauth.Auth, apiKey string, profile ClaudeDeviceProfile, configs ...*config.Config) string {
 	key := claudeDeviceProfileScopeKey(auth, apiKey)
-	if subclient := claudeDeviceProfileSubclientScope(profile); subclient != "" {
+	if subclient := claudeDeviceProfileSubclientScope(profile, configs...); subclient != "" {
 		key += "|subclient:" + subclient
 	}
 	return key
 }
 
-func claudeDeviceProfileCacheKey(auth *cliproxyauth.Auth, apiKey string, profile ClaudeDeviceProfile) string {
-	sum := sha256.Sum256([]byte(claudeDeviceProfileScopedKey(auth, apiKey, profile)))
+func claudeDeviceProfileCacheKey(auth *cliproxyauth.Auth, apiKey string, profile ClaudeDeviceProfile, configs ...*config.Config) string {
+	sum := sha256.Sum256([]byte(claudeDeviceProfileScopedKey(auth, apiKey, profile, configs...)))
 	return hex.EncodeToString(sum[:])
 }
 
-func claudeDeviceProfileKVKey(auth *cliproxyauth.Auth, apiKey string, profile ClaudeDeviceProfile) string {
-	return "cpa:claude:device-profile:" + homekv.HashKeyPart(claudeDeviceProfileScopedKey(auth, apiKey, profile))
+func claudeDeviceProfileKVKey(auth *cliproxyauth.Auth, apiKey string, profile ClaudeDeviceProfile, configs ...*config.Config) string {
+	return "cpa:claude:device-profile:" + homekv.HashKeyPart(claudeDeviceProfileScopedKey(auth, apiKey, profile, configs...))
 }
 
-func claudeDeviceProfileLockKVKey(auth *cliproxyauth.Auth, apiKey string, profile ClaudeDeviceProfile) string {
-	return "cpa:claude:device-profile-lock:" + homekv.HashKeyPart(claudeDeviceProfileScopedKey(auth, apiKey, profile))
+func claudeDeviceProfileLockKVKey(auth *cliproxyauth.Auth, apiKey string, profile ClaudeDeviceProfile, configs ...*config.Config) string {
+	return "cpa:claude:device-profile-lock:" + homekv.HashKeyPart(claudeDeviceProfileScopedKey(auth, apiKey, profile, configs...))
 }
 
 func startClaudeDeviceProfileCacheCleanup() {
@@ -434,17 +514,18 @@ func resolveClaudeDeviceProfileLocal(auth *cliproxyauth.Auth, apiKey string, hea
 	now := time.Now()
 	baseline := defaultClaudeDeviceProfile(cfg)
 	candidate, hasCandidate := extractClaudeDeviceProfile(headers, cfg)
+	scopeProfile := ClaudeDeviceProfile{}
 	if hasCandidate {
+		scopeProfile = candidate
 		candidate = pinClaudeDeviceProfilePlatform(candidate, baseline)
+		if plausibleClaudeDeviceProfileBaseline(candidate, baseline) {
+			candidate = normalizeClaudeDeviceProfile(candidate, baseline)
+		}
 	}
-	if hasCandidate && !meetsClaudeDeviceProfileBaseline(candidate, baseline) {
+	if hasCandidate && !plausibleClaudeDeviceProfileBaseline(candidate, baseline) {
 		hasCandidate = false
 	}
-	cacheProfile := ClaudeDeviceProfile{}
-	if hasCandidate {
-		cacheProfile = candidate
-	}
-	cacheKey := claudeDeviceProfileCacheKey(auth, apiKey, cacheProfile)
+	cacheKey := claudeDeviceProfileCacheKey(auth, apiKey, scopeProfile, cfg)
 
 	claudeDeviceProfileCacheMu.RLock()
 	entry, hasCached := claudeDeviceProfileCache[cacheKey]
@@ -496,23 +577,24 @@ func resolveClaudeDeviceProfileLocal(auth *cliproxyauth.Auth, apiKey string, hea
 func resolveClaudeDeviceProfileHome(ctx context.Context, client claudeDeviceProfileKVClient, auth *cliproxyauth.Auth, apiKey string, headers http.Header, cfg *config.Config) (ClaudeDeviceProfile, error) {
 	baseline := defaultClaudeDeviceProfile(cfg)
 	candidate, hasCandidate := extractClaudeDeviceProfile(headers, cfg)
+	scopeProfile := ClaudeDeviceProfile{}
 	if hasCandidate {
+		scopeProfile = candidate
 		candidate = pinClaudeDeviceProfilePlatform(candidate, baseline)
+		if plausibleClaudeDeviceProfileBaseline(candidate, baseline) {
+			candidate = normalizeClaudeDeviceProfile(candidate, baseline)
+		}
 	}
-	if hasCandidate && !meetsClaudeDeviceProfileBaseline(candidate, baseline) {
+	if hasCandidate && !plausibleClaudeDeviceProfileBaseline(candidate, baseline) {
 		hasCandidate = false
 	}
 
-	cacheProfile := ClaudeDeviceProfile{}
-	if hasCandidate {
-		cacheProfile = candidate
-	}
-	valueKey := claudeDeviceProfileKVKey(auth, apiKey, cacheProfile)
+	valueKey := claudeDeviceProfileKVKey(auth, apiKey, scopeProfile, cfg)
 	if !hasCandidate {
 		return readClaudeDeviceProfileFromHome(ctx, client, valueKey, baseline)
 	}
 
-	lockKey := claudeDeviceProfileLockKVKey(auth, apiKey, cacheProfile)
+	lockKey := claudeDeviceProfileLockKVKey(auth, apiKey, scopeProfile, cfg)
 	gotLock, errLock := client.KVSetNX(ctx, lockKey, []byte("1"), claudeDeviceProfileLockTTL)
 	if errLock != nil {
 		return ClaudeDeviceProfile{}, errLock
@@ -614,9 +696,26 @@ func (value claudeDeviceProfileKVValue) ToProfile() ClaudeDeviceProfile {
 	return profile
 }
 
-func ApplyClaudeDeviceProfileHeaders(r *http.Request, profile ClaudeDeviceProfile) {
+// ApplyClaudeDeviceProfileHeaders applies a stable software identity. An optional
+// UA from a confirmed native caller preserves the caller's entrypoint and supplies
+// only this request's extension fields.
+func ApplyClaudeDeviceProfileHeaders(r *http.Request, profile ClaudeDeviceProfile, requestUserAgent ...string) {
 	if r == nil {
 		return
+	}
+	userAgent := profile.UserAgent
+	if len(requestUserAgent) > 0 {
+		stable, validStable := parseClaudeCodeUserAgent(profile.UserAgent)
+		current, validCurrent := parseClaudeCodeUserAgent(requestUserAgent[0])
+		if validStable && validCurrent {
+			userAgent = stable.profileUserAgent
+			if current.entrypoint != "" && current.entrypoint != stable.entrypoint {
+				userAgent = ClaudeUserAgentWithEntrypoint(userAgent, current.entrypoint)
+			}
+			if len(current.requestFields) > 0 {
+				userAgent = strings.TrimSuffix(userAgent, ")") + "," + strings.Join(current.requestFields, ",") + ")"
+			}
+		}
 	}
 	for _, headerName := range []string{
 		"User-Agent",
@@ -627,21 +726,27 @@ func ApplyClaudeDeviceProfileHeaders(r *http.Request, profile ClaudeDeviceProfil
 	} {
 		r.Header.Del(headerName)
 	}
-	r.Header.Set("User-Agent", profile.UserAgent)
+	r.Header.Set("User-Agent", userAgent)
 	r.Header.Set("X-Stainless-Package-Version", profile.PackageVersion)
 	r.Header.Set("X-Stainless-Runtime-Version", profile.RuntimeVersion)
 	r.Header.Set("X-Stainless-Os", profile.OS)
 	r.Header.Set("X-Stainless-Arch", profile.Arch)
 }
 
-// DefaultClaudeVersion returns the version string (e.g. "2.1.280") from the
+// DefaultClaudeVersion returns the version string (e.g. "2.1.351") from the
 // current baseline device profile. It extracts the version from the User-Agent.
 func DefaultClaudeVersion(cfg *config.Config) string {
 	profile := defaultClaudeDeviceProfile(cfg)
 	if version, ok := parseClaudeCLIVersion(profile.UserAgent); ok {
 		return strconv.Itoa(version.major) + "." + strconv.Itoa(version.minor) + "." + strconv.Itoa(version.patch)
 	}
-	return "2.1.280"
+	// An operator may override User-Agent with a non-versioned value. Billing
+	// still needs the version from the current validated software baseline.
+	baseline := registry.GetClaudeCodeProfile().UserAgent
+	if cfg != nil && cfg.ClaudeProfileSnapshot != nil {
+		baseline = cfg.ClaudeProfileSnapshot.UserAgent
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(baseline, "claude-cli/"), " (external, cli)")
 }
 
 func ApplyClaudeDefaultDeviceProfileHeaders(r *http.Request, cfg *config.Config) {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,13 +13,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/googleultra"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
 	metaauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/meta"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -43,6 +46,67 @@ type antigravityOAuthService interface {
 	FetchProjectID(ctx context.Context, accessToken string) (string, error)
 }
 
+type antigravityLoginOAuthService interface {
+	FetchLoginIdentity(context.Context, string) (email, subject string, err error)
+	FetchLoginProject(context.Context, string) (antigravity.LoginProject, error)
+}
+
+type antigravityPKCEOAuthService interface {
+	BuildAuthURLWithPKCE(state, redirectURI, codeChallenge string) string
+	ExchangeCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*antigravity.TokenResponse, error)
+}
+
+type claudeOAuthService interface {
+	GenerateAuthURL(state string, pkceCodes *claude.PKCECodes) (string, string, error)
+	ExchangeCodeForTokens(ctx context.Context, code, state string, pkceCodes *claude.PKCECodes) (*claude.ClaudeAuthBundle, error)
+	CreateTokenStorage(bundle *claude.ClaudeAuthBundle) *claude.ClaudeTokenStorage
+}
+
+type kimiOAuthService interface {
+	StartDeviceFlow(ctx context.Context) (*kimi.DeviceCodeResponse, error)
+	WaitForAuthorization(ctx context.Context, deviceCode *kimi.DeviceCodeResponse) (*kimi.KimiAuthBundle, error)
+	CreateTokenStorage(bundle *kimi.KimiAuthBundle) *kimi.KimiTokenStorage
+}
+
+type xaiOAuthService interface {
+	StartDeviceFlow(ctx context.Context) (*xaiauth.DeviceCodeResponse, error)
+	WaitForAuthorization(ctx context.Context, dc *xaiauth.DeviceCodeResponse) (*xaiauth.AuthBundle, error)
+	CreateTokenStorage(bundle *xaiauth.AuthBundle) *xaiauth.TokenStorage
+}
+
+type metaOAuthService interface {
+	StartDeviceFlow(ctx context.Context) (*metaauth.DeviceCodeResponse, error)
+	WaitForAuthorization(ctx context.Context, dc *metaauth.DeviceCodeResponse) (*metaauth.MetaAuthBundle, error)
+	CreateTokenStorage(bundle *metaauth.MetaAuthBundle) *metaauth.MetaTokenStorage
+}
+
+var (
+	newClaudeOAuthService = func(cfg *config.Config, proxyURL string) claudeOAuthService {
+		return claude.NewClaudeAuthWithProxyURL(cfg, proxyURL)
+	}
+	newKimiOAuthService = func(cfg *config.Config, domain string) kimiOAuthService {
+		return kimi.NewKimiAuthWithDomain(cfg, domain)
+	}
+	newXAIOAuthService = func(cfg *config.Config, proxyURL string) xaiOAuthService {
+		return xaiauth.NewXAIAuthWithProxyURL(cfg, proxyURL)
+	}
+	newMetaOAuthService = func(cfg *config.Config, proxyURL string) metaOAuthService {
+		return metaauth.NewMetaAuthWithProxyURL(cfg, proxyURL)
+	}
+)
+
+func bindOAuthSessionTarget(c *gin.Context, state string, respPayload gin.H) (oauthRecoveryTarget, bool) {
+	sessionTarget, hasSessionTarget := oauthSessionTargetFromContext(c)
+	if !hasSessionTarget {
+		return oauthRecoveryTarget{}, false
+	}
+	SetOAuthSessionTarget(state, sessionTarget)
+	if respPayload != nil {
+		respPayload["target_auth_id"] = sessionTarget.AuthID
+	}
+	return sessionTarget, true
+}
+
 func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
@@ -58,7 +122,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	}
 
 	// Generate random state parameter
-	state, err := misc.GenerateRandomState()
+	state, err := claude.GenerateState()
 	if err != nil {
 		log.Errorf("Failed to generate state parameter: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
@@ -68,7 +132,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	sessionProxyURL := oauthSessionProxyURLFromContext(c)
 	cfg := h.oauthConfigWithProxy(sessionProxyURL)
 	// Initialize Claude auth service
-	anthropicAuth := claude.NewClaudeAuthWithProxyURL(cfg, sessionProxyURL)
+	anthropicAuth := newClaudeOAuthService(cfg, sessionProxyURL)
 
 	// Generate authorization URL (then override redirect_uri to reuse server port)
 	authURL, state, err := anthropicAuth.GenerateAuthURL(state, pkceCodes)
@@ -79,6 +143,8 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	}
 
 	RegisterOAuthSessionWithProxy(state, "anthropic", sessionProxyURL)
+	respPayload := gin.H{"status": "ok", "url": authURL, "state": state}
+	bindOAuthSessionTarget(c, state, respPayload)
 
 	isWebUI := isWebUIRequest(c)
 	var forwarder *callbackForwarder
@@ -174,6 +240,12 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		if tokenStorage.OrganizationName != "" {
 			metadata["organization_name"] = tokenStorage.OrganizationName
 		}
+		if tokenStorage.OrganizationType != "" {
+			metadata["organization_type"] = tokenStorage.OrganizationType
+		}
+		if tokenStorage.RateLimitTier != "" {
+			metadata["rate_limit_tier"] = tokenStorage.RateLimitTier
+		}
 		if len(tokenStorage.DeviceIDs) > 0 {
 			metadata[claude.ClaudeDeviceIDsMetadataKey] = append([]string(nil), tokenStorage.DeviceIDs...)
 		}
@@ -185,14 +257,8 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 			Storage:  tokenStorage,
 			Metadata: metadata,
 		}
-		applySessionProxyToAuthRecord(record, sessionProxyURL)
-		if errGuard := claimOAuthSessionCommit(state, "anthropic"); errGuard != nil {
-			return
-		}
-		savedPath, errSave := h.saveTokenRecord(ctx, record)
-		if errSave != nil {
-			log.Errorf("Failed to save authentication tokens: %v", errSave)
-			FailOAuthSessionCommit(state, "Failed to save authentication tokens")
+		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "anthropic", sessionProxyURL, record, "Failed to save authentication tokens", false)
+		if !okSaved {
 			return
 		}
 
@@ -201,10 +267,9 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 			fmt.Println("API key obtained and saved")
 		}
 		fmt.Println("You can now use Claude services through this CLI")
-		CompleteOAuthSession(state)
 	}()
 
-	c.JSON(200, gin.H{"status": "ok", "url": authURL, "state": state})
+	c.JSON(200, respPayload)
 }
 
 func (h *Handler) RequestCodexToken(c *gin.Context) {
@@ -249,6 +314,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 	}
 
 	isWebUI := isWebUIRequest(c)
+	callbackPort := codexCallbackPort
 	var forwarder *callbackForwarder
 	if isWebUI {
 		targetURL, errTarget := h.managementCallbackURL("/codex/callback")
@@ -257,8 +323,16 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
 			return
 		}
+		siwcTargetURL, errSIWCTarget := h.managementCallbackURL("/v8/management/oauth/callback")
+		if errSIWCTarget != nil {
+			log.WithError(errSIWCTarget).Error("failed to compute SIWC callback target")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
+			return
+		}
 		var errStart error
-		if forwarder, errStart = startCallbackForwarder(codexCallbackPort, "codex", targetURL); errStart != nil {
+		if forwarder, errStart = startCallbackForwarderWithTargetResolver(callbackPort, "codex", func(r *http.Request) string {
+			return h.resolveCodexCallbackForwardTarget(r, targetURL, siwcTargetURL)
+		}); errStart != nil {
 			log.WithError(errStart).Error("failed to start codex callback forwarder")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start callback server"})
 			return
@@ -267,7 +341,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 
 	go func() {
 		if isWebUI {
-			defer stopCallbackForwarderInstance(codexCallbackPort, forwarder)
+			defer stopCallbackForwarderInstance(callbackPort, forwarder)
 		}
 
 		// Wait for callback file
@@ -340,16 +414,6 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 		tokenStorage := openaiAuth.CreateTokenStorage(bundle)
 		tokenStorage.PlanType = planType
 		fileName := codex.CredentialFileName(tokenStorage.Email, planType, hashAccountID, true)
-		if target, okTarget := GetOAuthSessionTarget(state); okTarget && target.AuthID != "" {
-			if !matchesOAuthRecoveryTarget(target, tokenStorage.Email, tokenStorage.AccountID, fileName) {
-				SetOAuthSessionError(state, "Authenticated account does not match target credential")
-				log.Warnf("Codex OAuth recovery rejected for %s: authenticated account does not match target credential", target.AuthID)
-				return
-			}
-			if target.FileName != "" {
-				fileName = target.FileName
-			}
-		}
 		record := &coreauth.Auth{
 			ID:       fileName,
 			Provider: "codex",
@@ -364,63 +428,15 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 				"plan_type": planType,
 			},
 		}
-		target, hasTarget := GetOAuthSessionTarget(state)
-		if hasTarget && target.AuthID != "" {
-			record.ID = target.AuthID
-		}
-		var hadPrevAuth bool
-		var prevVersion uint64
-		var prevEpoch uint64
-		if h.authManager != nil {
-			if existing, okExisting := h.authManager.GetByID(record.ID); okExisting && existing != nil {
-				hadPrevAuth = true
-				prevVersion = existing.CredentialVersion
-				prevEpoch = existing.RegistrationEpoch
-			}
-		}
-		applySessionProxyToAuthRecord(record, sessionProxyURL)
-		if errGuard := claimOAuthSessionCommit(state, "codex"); errGuard != nil {
+		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "codex", sessionProxyURL, record, "Failed to save authentication tokens", true)
+		if !okSaved {
 			return
-		}
-		savedPath, errSave := h.saveTokenRecord(ctx, record)
-		if errSave != nil && strings.TrimSpace(savedPath) == "" {
-			FailOAuthSessionCommit(state, "Failed to save authentication tokens")
-			log.Errorf("Failed to save authentication tokens: %v", errSave)
-			return
-		}
-		savedGrantHash := oauthGrantFingerprint(tokenStorage.AccessToken, tokenStorage.RefreshToken, tokenStorage.Email, tokenStorage.AccountID)
-		var adopted bool
-		var adoptedVersion uint64
-		var adoptedEpoch uint64
-		var adoptErr string
-		if errSave != nil {
-			adoptErr = "Credential saved to storage, but runtime adoption failed"
-			log.Errorf("Codex credential saved to %s, but runtime adoption failed: %v", savedPath, errSave)
-		} else if h.authManager != nil {
-			if runtimeAuth, okRuntime := h.authManager.GetByID(record.ID); okRuntime && runtimeAuth != nil {
-				if authGrantFingerprint(runtimeAuth) == savedGrantHash {
-					adopted = true
-					adoptedVersion = runtimeAuth.CredentialVersion
-					adoptedEpoch = runtimeAuth.RegistrationEpoch
-				} else {
-					adoptErr = "Credential saved to storage, but runtime did not adopt the new credential version"
-				}
-			} else {
-				adoptErr = "Credential saved to storage, but was not registered in active runtime"
-			}
-		}
-		var verifyErr string
-		if adopted && hasTarget && target.VerifyAfterLogin && h.authManager != nil {
-			if _, errVerify := h.authManager.VerifyInference(ctx, record.ID, target.VerifyModel); errVerify != nil {
-				verifyErr = coreauth.SanitizeRenewalMessage(errVerify.Error())
-			}
 		}
 		fmt.Printf("Authentication successful! Token saved to %s\n", savedPath)
 		if bundle.APIKey != "" {
 			fmt.Println("API key obtained and saved")
 		}
 		fmt.Println("You can now use Codex services through this CLI")
-		CompleteOAuthSessionWithOutcome(state, record.ID, savedGrantHash, strings.TrimSpace(savedPath) != "", adopted, hadPrevAuth, prevVersion, prevEpoch, adoptedVersion, adoptedEpoch, adoptErr, verifyErr)
 	}()
 
 	respPayload := gin.H{"status": "ok", "url": authURL, "state": state}
@@ -430,11 +446,36 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 	c.JSON(200, respPayload)
 }
 
+func isIdentitylessOAuthProvider(provider string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(provider))
+	return trimmed == "kimi" || trimmed == "kimi-ai"
+}
+
 func matchesOAuthRecoveryTarget(target oauthRecoveryTarget, email, accountID, candidateFileName string) bool {
+	return matchesOAuthRecoveryTargetWithOrg(target, email, accountID, "", candidateFileName)
+}
+
+func matchesOAuthRecoveryTargetWithOrg(target oauthRecoveryTarget, email, accountID, organizationID, candidateFileName string) bool {
 	targetAccountID := strings.TrimSpace(target.AccountID)
 	targetEmail := strings.TrimSpace(target.Email)
+	targetOrgID := strings.TrimSpace(target.OrganizationID)
 	gotAccountID := strings.TrimSpace(accountID)
 	gotEmail := strings.TrimSpace(email)
+	gotOrgID := strings.TrimSpace(organizationID)
+
+	if targetOrgID != "" {
+		if gotOrgID == "" || !strings.EqualFold(gotOrgID, targetOrgID) {
+			return false
+		}
+	}
+
+	if strings.EqualFold(strings.TrimSpace(target.Provider), "xai") && (targetEmail != "" || targetAccountID != "") {
+		emailMatches := targetEmail != "" && gotEmail != "" && strings.EqualFold(targetEmail, gotEmail)
+		emailConflicts := targetEmail != "" && gotEmail != "" && !strings.EqualFold(targetEmail, gotEmail)
+		subjectMatches := targetAccountID != "" && gotAccountID != "" && targetAccountID == gotAccountID
+		subjectConflicts := targetAccountID != "" && gotAccountID != "" && targetAccountID != gotAccountID
+		return (emailMatches || subjectMatches) && !emailConflicts && !subjectConflicts
+	}
 
 	if targetAccountID != "" {
 		if gotAccountID == "" || !strings.EqualFold(gotAccountID, targetAccountID) {
@@ -448,13 +489,165 @@ func matchesOAuthRecoveryTarget(target oauthRecoveryTarget, email, accountID, ca
 	}
 	if targetAccountID == "" && targetEmail == "" {
 		if gotAccountID == "" && gotEmail == "" {
-			return false
+			return isIdentitylessOAuthProvider(target.Provider)
 		}
 		if target.FileName != "" && candidateFileName != target.FileName && candidateFileName != target.AuthID {
 			return false
 		}
 	}
 	return true
+}
+
+func applyOAuthRecoveryTargetToRecord(target oauthRecoveryTarget, record *coreauth.Auth) bool {
+	if record == nil || strings.TrimSpace(target.AuthID) == "" {
+		return false
+	}
+	gotEmail, gotAccountID := authIdentityEmailAndAccountID(record)
+	gotOrgID := authIdentityOrganizationID(record)
+	candidateFileName := coreauth.EnsureAuthJSONFileName(firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID)))
+
+	if !matchesOAuthRecoveryTargetWithOrg(target, gotEmail, gotAccountID, gotOrgID, candidateFileName) {
+		return false
+	}
+
+	if strings.EqualFold(strings.TrimSpace(record.Provider), "xai") {
+		if gotEmail == "" && strings.TrimSpace(target.Email) != "" {
+			preservedEmail := strings.TrimSpace(target.Email)
+			if record.Metadata == nil {
+				record.Metadata = make(map[string]any)
+			}
+			record.Metadata["email"] = preservedEmail
+			if storage, ok := record.Storage.(*xaiauth.TokenStorage); ok && storage != nil {
+				storage.Email = preservedEmail
+			}
+			if record.Label == "" || record.Label == "xAI" {
+				record.Label = preservedEmail
+			}
+		}
+		if gotAccountID == "" && strings.TrimSpace(target.AccountID) != "" {
+			preservedSub := strings.TrimSpace(target.AccountID)
+			if record.Metadata == nil {
+				record.Metadata = make(map[string]any)
+			}
+			record.Metadata["sub"] = preservedSub
+			if storage, ok := record.Storage.(*xaiauth.TokenStorage); ok && storage != nil {
+				storage.Subject = preservedSub
+			}
+		}
+	}
+
+	record.ID = target.AuthID
+	targetFileName := strings.TrimSpace(target.FileName)
+	if targetFileName == "" {
+		targetFileName = target.AuthID
+	}
+	targetPath := strings.TrimSpace(target.Path)
+	if targetPath == "" && strings.ContainsAny(target.AuthID, "/\\") {
+		targetFileName = target.AuthID
+	}
+	record.FileName = targetFileName
+	if record.Attributes == nil {
+		record.Attributes = make(map[string]string)
+	}
+	if targetPath != "" {
+		record.Attributes[coreauth.AttributePath] = targetPath
+		record.Attributes[coreauth.AttributeSource] = targetPath
+	} else {
+		delete(record.Attributes, coreauth.AttributePath)
+		record.Attributes[coreauth.AttributeSource] = targetFileName
+	}
+	return true
+}
+
+func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, state, sessionProvider, sessionProxyURL string, record *coreauth.Auth, failSaveMessage string, alwaysTrackOutcome bool) (string, bool) {
+	if record == nil {
+		SetOAuthSessionError(state, failSaveMessage)
+		return "", false
+	}
+	target, hasTarget := GetOAuthSessionTarget(state)
+	isTargeted := hasTarget && strings.TrimSpace(target.AuthID) != ""
+	if isTargeted {
+		if strings.TrimSpace(target.Provider) != "" && strings.TrimSpace(record.Provider) != "" &&
+			!h.oauthTargetProviderMatches(target.Provider, record.Provider) {
+			SetOAuthSessionError(state, "Authenticated account does not match target credential")
+			log.Warnf("%s OAuth recovery rejected for %s: provider %s does not match target provider %s", record.Provider, target.AuthID, record.Provider, target.Provider)
+			return "", false
+		}
+		if !applyOAuthRecoveryTargetToRecord(target, record) {
+			SetOAuthSessionError(state, "Authenticated account does not match target credential")
+			log.Warnf("%s OAuth recovery rejected for %s: authenticated account does not match target credential", record.Provider, target.AuthID)
+			return "", false
+		}
+		ctx = withTargetedOAuthSave(ctx)
+	}
+
+	var hadPrevAuth bool
+	var prevVersion uint64
+	var prevEpoch uint64
+	if h != nil && h.authManager != nil {
+		if existing, okExisting := h.authManager.GetByID(record.ID); okExisting && existing != nil {
+			hadPrevAuth = true
+			prevVersion = existing.CredentialVersion
+			prevEpoch = existing.RegistrationEpoch
+		}
+	}
+
+	applySessionProxyToAuthRecord(record, sessionProxyURL)
+	if errGuard := claimOAuthSessionCommit(state, sessionProvider); errGuard != nil {
+		return "", false
+	}
+	savedPath, errSave := h.saveTokenRecord(ctx, record)
+	if !alwaysTrackOutcome && !isTargeted {
+		if errSave != nil {
+			log.Errorf("%s: %v", failSaveMessage, errSave)
+			sessionErr := failSaveMessage
+			if errors.Is(errSave, sdkAuth.ErrAntigravityLoginRecovery) {
+				sessionErr = fmt.Sprintf("%s: existing Antigravity credential could not be verified automatically; retry with targeted credential recovery (pass name or auth_index to /v8/management/oauth/auth-url)", failSaveMessage)
+			}
+			FailOAuthSessionCommit(state, sessionErr)
+			return "", false
+		}
+		CompleteOAuthSession(state)
+		return savedPath, true
+	}
+
+	if errSave != nil && strings.TrimSpace(savedPath) == "" {
+		FailOAuthSessionCommit(state, failSaveMessage)
+		log.Errorf("%s: %v", failSaveMessage, errSave)
+		return "", false
+	}
+
+	savedGrantHash := authGrantFingerprint(record)
+	var adopted bool
+	var adoptedVersion uint64
+	var adoptedEpoch uint64
+	var adoptErr string
+	if errSave != nil {
+		adoptErr = "Credential saved to storage, but runtime adoption failed"
+		log.Errorf("%s credential saved to %s, but runtime adoption failed: %v", record.Provider, savedPath, errSave)
+	} else if h != nil && h.authManager != nil {
+		if runtimeAuth, okRuntime := h.authManager.GetByID(record.ID); okRuntime && runtimeAuth != nil {
+			if authGrantFingerprint(runtimeAuth) == savedGrantHash || runtimeAuth.AdoptedGrantHash == savedGrantHash {
+				adopted = true
+				adoptedVersion = runtimeAuth.CredentialVersion
+				adoptedEpoch = runtimeAuth.RegistrationEpoch
+			} else {
+				adoptErr = "Credential saved to storage, but runtime did not adopt the new credential version"
+			}
+		} else {
+			adoptErr = "Credential saved to storage, but was not registered in active runtime"
+		}
+	}
+
+	var verifyErr string
+	if adopted && isTargeted && target.VerifyAfterLogin && h != nil && h.authManager != nil {
+		if _, errVerify := h.authManager.VerifyInference(ctx, record.ID, target.VerifyModel); errVerify != nil {
+			verifyErr = coreauth.SanitizeRenewalMessage(errVerify.Error())
+		}
+	}
+
+	CompleteOAuthSessionWithOutcome(state, record.ID, savedGrantHash, strings.TrimSpace(savedPath) != "", adopted, hadPrevAuth, prevVersion, prevEpoch, adoptedVersion, adoptedEpoch, adoptErr, verifyErr)
+	return savedPath, true
 }
 
 func oauthGrantFingerprint(accessToken, refreshToken, email, accountID string) string {
@@ -467,20 +660,71 @@ func authGrantFingerprint(auth *coreauth.Auth) string {
 	}
 	var accessToken, refreshToken, accountID string
 	email := authEmail(auth)
-	if storage, ok := auth.Storage.(*codex.CodexTokenStorage); ok && storage != nil {
-		accessToken = strings.TrimSpace(storage.AccessToken)
-		refreshToken = strings.TrimSpace(storage.RefreshToken)
-		accountID = strings.TrimSpace(storage.AccountID)
+	switch storage := auth.Storage.(type) {
+	case *codex.CodexTokenStorage:
+		if storage != nil {
+			accessToken = strings.TrimSpace(storage.AccessToken)
+			refreshToken = strings.TrimSpace(storage.RefreshToken)
+			accountID = strings.TrimSpace(storage.AccountID)
+			if email == "" {
+				email = strings.TrimSpace(storage.Email)
+			}
+		}
+	case *claude.ClaudeTokenStorage:
+		if storage != nil {
+			accessToken = strings.TrimSpace(storage.AccessToken)
+			refreshToken = strings.TrimSpace(storage.RefreshToken)
+			if email == "" {
+				email = strings.TrimSpace(storage.Email)
+			}
+		}
+	case *kimi.KimiTokenStorage:
+		if storage != nil {
+			accessToken = strings.TrimSpace(storage.AccessToken)
+			refreshToken = strings.TrimSpace(storage.RefreshToken)
+		}
+	case *xaiauth.TokenStorage:
+		if storage != nil {
+			accessToken = strings.TrimSpace(storage.AccessToken)
+			refreshToken = strings.TrimSpace(storage.RefreshToken)
+			if email == "" {
+				email = strings.TrimSpace(storage.Email)
+			}
+		}
+	case *metaauth.MetaTokenStorage:
+		if storage != nil {
+			accessToken = strings.TrimSpace(storage.AccessToken)
+			if email == "" {
+				email = strings.TrimSpace(storage.Email)
+			}
+		}
 	}
 	if auth.Metadata != nil {
 		if accessToken == "" {
 			accessToken, _ = auth.Metadata["access_token"].(string)
+		}
+		if accessToken == "" {
+			accessToken, _ = auth.Metadata["api_key"].(string)
+		}
+		if accessToken == "" {
+			accessToken, _ = auth.Metadata["session_token"].(string)
 		}
 		if refreshToken == "" {
 			refreshToken, _ = auth.Metadata["refresh_token"].(string)
 		}
 		if accountID == "" {
 			accountID, _ = auth.Metadata["account_id"].(string)
+		}
+	}
+	if auth.Attributes != nil {
+		if accessToken == "" {
+			accessToken = strings.TrimSpace(auth.Attributes["api_key"])
+		}
+		if accessToken == "" {
+			accessToken = strings.TrimSpace(auth.Attributes["session_token"])
+		}
+		if accountID == "" {
+			accountID = strings.TrimSpace(auth.Attributes["account_id"])
 		}
 	}
 	if (accessToken == "" || refreshToken == "" || accountID == "" || email == "") && auth.Storage != nil {
@@ -490,6 +734,12 @@ func authGrantFingerprint(auth *coreauth.Auth) string {
 				if json.Unmarshal(raw, &rawMap) == nil {
 					if accessToken == "" {
 						accessToken, _ = rawMap["access_token"].(string)
+					}
+					if accessToken == "" {
+						accessToken, _ = rawMap["api_key"].(string)
+					}
+					if accessToken == "" {
+						accessToken, _ = rawMap["session_token"].(string)
 					}
 					if refreshToken == "" {
 						refreshToken, _ = rawMap["refresh_token"].(string)
@@ -508,6 +758,10 @@ func authGrantFingerprint(auth *coreauth.Auth) string {
 }
 
 func (h *Handler) RequestAntigravityToken(c *gin.Context) {
+	h.requestAntigravityToken(c, false)
+}
+
+func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
 
@@ -524,22 +778,53 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		return
 	}
 
+	var (
+		pkceSvc      antigravityPKCEOAuthService
+		supportsPKCE bool
+		pkceCodes    *antigravity.PKCECodes
+	)
+	if v8Login {
+		pkceSvc, supportsPKCE = authSvc.(antigravityPKCEOAuthService)
+		if supportsPKCE {
+			var errPKCE error
+			pkceCodes, errPKCE = antigravity.GeneratePKCECodes()
+			if errPKCE != nil {
+				log.Errorf("Failed to generate PKCE codes: %v", errPKCE)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
+				return
+			}
+		}
+	}
+
 	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", antigravity.CallbackPort)
-	authURL := authSvc.BuildAuthURL(state, redirectURI)
+	var authURL string
+	if supportsPKCE {
+		authURL = pkceSvc.BuildAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
+	} else {
+		authURL = authSvc.BuildAuthURL(state, redirectURI)
+	}
 
 	RegisterOAuthSessionWithProxy(state, "antigravity", sessionProxyURL)
+	respPayload := gin.H{"status": "ok", "url": authURL, "state": state}
+	bindOAuthSessionTarget(c, state, respPayload)
 
 	isWebUI := isWebUIRequest(c)
 	var forwarder *callbackForwarder
 	if isWebUI {
 		targetURL, errTarget := h.managementCallbackURL("/antigravity/callback")
 		if errTarget != nil {
+			if v8Login {
+				CancelOAuthSession(state)
+			}
 			log.WithError(errTarget).Error("failed to compute antigravity callback target")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
 			return
 		}
 		var errStart error
 		if forwarder, errStart = startCallbackForwarder(antigravity.CallbackPort, "antigravity", targetURL); errStart != nil {
+			if v8Login {
+				CancelOAuthSession(state)
+			}
 			log.WithError(errStart).Error("failed to start antigravity callback forwarder")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start callback server"})
 			return
@@ -552,6 +837,13 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		}
 
 		waitFile := filepath.Join(cfg.AuthDir, fmt.Sprintf(".oauth-antigravity-%s.oauth", state))
+		if v8Login {
+			defer func() {
+				if errRemove := os.Remove(waitFile); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+					log.Warn("Failed to clean up Antigravity OAuth callback file")
+				}
+			}()
+		}
 		deadline := time.Now().Add(5 * time.Minute)
 		var authCode string
 		for {
@@ -568,7 +860,9 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 				_ = json.Unmarshal(data, &payload)
 				_ = os.Remove(waitFile)
 				if errStr := strings.TrimSpace(payload["error"]); errStr != "" {
-					log.Errorf("Authentication failed: %s", errStr)
+					if !v8Login {
+						log.Errorf("Authentication failed: %s", errStr)
+					}
 					SetOAuthSessionError(state, "Authentication failed")
 					return
 				}
@@ -588,17 +882,40 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			time.Sleep(500 * time.Millisecond)
 		}
 
-		tokenResp, errToken := authSvc.ExchangeCodeForTokens(ctx, authCode, redirectURI)
+		credentialCtx := ctx
+		if v8Login {
+			var cancel context.CancelFunc
+			credentialCtx, cancel = context.WithTimeout(ctx, antigravity.OAuthLoginTimeout)
+			defer cancel()
+		}
+		var tokenResp *antigravity.TokenResponse
+		var errToken error
+		if supportsPKCE {
+			tokenResp, errToken = pkceSvc.ExchangeCodeForTokensWithPKCE(credentialCtx, authCode, redirectURI, pkceCodes.CodeVerifier)
+		} else {
+			tokenResp, errToken = authSvc.ExchangeCodeForTokens(credentialCtx, authCode, redirectURI)
+		}
 		if errToken != nil {
-			log.Errorf("Failed to exchange token: %s", redactSessionProxyInString(errToken.Error(), sessionProxyURL))
+			if !v8Login {
+				log.Errorf("Failed to exchange token: %s", redactSessionProxyInString(errToken.Error(), sessionProxyURL))
+			}
 			SetOAuthSessionError(state, "Failed to exchange token")
 			return
 		}
 
+		if tokenResp == nil {
+			SetOAuthSessionError(state, "Failed to exchange token")
+			return
+		}
 		accessToken := strings.TrimSpace(tokenResp.AccessToken)
 		if accessToken == "" {
 			log.Error("antigravity: token exchange returned empty access token")
 			SetOAuthSessionError(state, "Failed to exchange token")
+			return
+		}
+
+		if v8Login {
+			h.completeAntigravityV8Login(ctx, credentialCtx, authSvc, tokenResp, state, sessionProxyURL)
 			return
 		}
 
@@ -615,21 +932,19 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			return
 		}
 
-		projectID := ""
-		if accessToken != "" {
-			fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
-			if errProject != nil {
-				if sessionProxyURL != "" {
-					log.Errorf("antigravity: failed to fetch project ID: %s", redactSessionProxyInString(errProject.Error(), sessionProxyURL))
-					SetOAuthSessionError(state, "Failed to fetch project ID")
-					return
-				}
-				log.Warnf("antigravity: failed to fetch project ID: %v", errProject)
-			} else {
-				projectID = fetchedProjectID
-				log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
-			}
+		fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
+		if errProject != nil {
+			log.Errorf("antigravity: failed to fetch project ID: %s", redactSessionProxyInString(errProject.Error(), sessionProxyURL))
+			SetOAuthSessionError(state, "Failed to fetch project ID")
+			return
 		}
+		projectID := strings.TrimSpace(fetchedProjectID)
+		if projectID == "" {
+			log.Error("antigravity: project ID discovery returned empty project")
+			SetOAuthSessionError(state, "Failed to fetch project ID")
+			return
+		}
+		log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
 
 		now := time.Now()
 		metadata := map[string]any{
@@ -660,18 +975,11 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			Label:    label,
 			Metadata: metadata,
 		}
-		applySessionProxyToAuthRecord(record, sessionProxyURL)
-		if errGuard := claimOAuthSessionCommit(state, "antigravity"); errGuard != nil {
-			return
-		}
-		savedPath, errSave := h.saveTokenRecord(ctx, record)
-		if errSave != nil {
-			log.Errorf("Failed to save token to file: %v", errSave)
-			FailOAuthSessionCommit(state, "Failed to save token to file")
+		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", false)
+		if !okSaved {
 			return
 		}
 
-		CompleteOAuthSession(state)
 		fmt.Printf("Authentication successful! Token saved to %s\n", savedPath)
 		if projectID != "" {
 			fmt.Printf("Using GCP project: %s\n", util.HideAPIKey(projectID))
@@ -679,7 +987,35 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		fmt.Println("You can now use Antigravity services through this CLI")
 	}()
 
-	c.JSON(200, gin.H{"status": "ok", "url": authURL, "state": state})
+	c.JSON(200, respPayload)
+}
+
+func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context, authSvc antigravityOAuthService, token *antigravity.TokenResponse, state, sessionProxyURL string) {
+	service, ok := authSvc.(antigravityLoginOAuthService)
+	if !ok {
+		SetOAuthSessionError(state, "Antigravity login verification unavailable")
+		return
+	}
+	accessToken := strings.TrimSpace(token.AccessToken)
+	email, subject, errIdentity := service.FetchLoginIdentity(credentialCtx, accessToken)
+	if errIdentity != nil {
+		SetOAuthSessionError(state, "Failed to verify Google account identity")
+		return
+	}
+	project, errProject := service.FetchLoginProject(credentialCtx, accessToken)
+	if errProject != nil || !antigravity.ValidLoginProjectID(project.ID) {
+		SetOAuthSessionError(state, "Failed to verify project or account eligibility")
+		return
+	}
+	record := sdkAuth.BuildAntigravityLoginAuth(token, email, subject, project)
+	if record == nil || credentialCtx.Err() != nil {
+		SetOAuthSessionError(state, "Incomplete or expired login credential")
+		return
+	}
+	commitCtx := withAntigravityLoginIdentityFetcher(ctx, service.FetchLoginIdentity)
+	if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(commitCtx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", false); okSaved {
+		fmt.Println("Antigravity authentication successful")
+	}
 }
 
 func (h *Handler) RequestXAIToken(c *gin.Context) {
@@ -691,7 +1027,7 @@ func (h *Handler) RequestXAIToken(c *gin.Context) {
 	sessionProxyURL := oauthSessionProxyURLFromContext(c)
 	cfg := h.oauthConfigWithProxy(sessionProxyURL)
 	state := fmt.Sprintf("xai-%d", time.Now().UnixNano())
-	authSvc := xaiauth.NewXAIAuthWithProxyURL(cfg, sessionProxyURL)
+	authSvc := newXAIOAuthService(cfg, sessionProxyURL)
 
 	deviceFlow, errStartDeviceFlow := authSvc.StartDeviceFlow(ctx)
 	if errStartDeviceFlow != nil {
@@ -705,6 +1041,16 @@ func (h *Handler) RequestXAIToken(c *gin.Context) {
 	}
 
 	RegisterOAuthSessionWithProxy(state, "xai", sessionProxyURL)
+	response := gin.H{"status": "ok", "url": authURL, "state": state, "flow": "device"}
+	if userCode := strings.TrimSpace(deviceFlow.UserCode); userCode != "" {
+		response["user_code"] = userCode
+	}
+	if deviceFlow.ExpiresIn > 0 {
+		response["expires_in"] = deviceFlow.ExpiresIn
+	} else {
+		response["expires_in"] = int(xaiauth.MaxPollDuration / time.Second)
+	}
+	bindOAuthSessionTarget(c, state, response)
 
 	go func() {
 		pollCtx, cancelPoll := context.WithCancel(ctx)
@@ -770,31 +1116,15 @@ func (h *Handler) RequestXAIToken(c *gin.Context) {
 				"base_url":  tokenStorage.BaseURL,
 			},
 		}
-		applySessionProxyToAuthRecord(record, sessionProxyURL)
-		if errGuard := claimOAuthSessionCommit(state, "xai"); errGuard != nil {
-			return
-		}
-		savedPath, errSave := h.saveTokenRecord(ctx, record)
-		if errSave != nil {
-			log.Errorf("Failed to save xAI token to file: %v", errSave)
-			FailOAuthSessionCommit(state, "Failed to save token to file")
+		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "xai", sessionProxyURL, record, "Failed to save token to file", false)
+		if !okSaved {
 			return
 		}
 
-		CompleteOAuthSession(state)
 		fmt.Printf("Authentication successful! Token saved to %s\n", savedPath)
 		fmt.Println("You can now use xAI services through this CLI")
 	}()
 
-	response := gin.H{"status": "ok", "url": authURL, "state": state, "flow": "device"}
-	if userCode := strings.TrimSpace(deviceFlow.UserCode); userCode != "" {
-		response["user_code"] = userCode
-	}
-	if deviceFlow.ExpiresIn > 0 {
-		response["expires_in"] = deviceFlow.ExpiresIn
-	} else {
-		response["expires_in"] = int(xaiauth.MaxPollDuration / time.Second)
-	}
 	c.JSON(200, response)
 }
 
@@ -807,7 +1137,7 @@ func (h *Handler) RequestMetaToken(c *gin.Context) {
 	sessionProxyURL := oauthSessionProxyURLFromContext(c)
 	cfg := h.oauthConfigWithProxy(sessionProxyURL)
 	state := fmt.Sprintf("meta-%d", time.Now().UnixNano())
-	authSvc := metaauth.NewMetaAuthWithProxyURL(cfg, sessionProxyURL)
+	authSvc := newMetaOAuthService(cfg, sessionProxyURL)
 
 	deviceFlow, errStartDeviceFlow := authSvc.StartDeviceFlow(ctx)
 	if errStartDeviceFlow != nil {
@@ -821,6 +1151,16 @@ func (h *Handler) RequestMetaToken(c *gin.Context) {
 	}
 
 	RegisterOAuthSessionWithProxy(state, "meta", sessionProxyURL)
+	response := gin.H{"status": "ok", "url": authURL, "state": state, "flow": "device"}
+	if userCode := strings.TrimSpace(deviceFlow.UserCode); userCode != "" {
+		response["user_code"] = userCode
+	}
+	if deviceFlow.ExpiresIn > 0 {
+		response["expires_in"] = deviceFlow.ExpiresIn
+	} else {
+		response["expires_in"] = int(metaauth.MaxPollDuration / time.Second)
+	}
+	bindOAuthSessionTarget(c, state, response)
 
 	go func() {
 		pollCtx, cancelPoll := context.WithCancel(ctx)
@@ -849,31 +1189,15 @@ func (h *Handler) RequestMetaToken(c *gin.Context) {
 		}
 
 		record := buildMetaAuthRecord(bundle, tokenStorage)
-		applySessionProxyToAuthRecord(record, sessionProxyURL)
-		if errGuard := claimOAuthSessionCommit(state, "meta"); errGuard != nil {
-			return
-		}
-		savedPath, errSave := h.saveTokenRecord(ctx, record)
-		if errSave != nil {
-			log.Errorf("Failed to save Meta token to file: %v", errSave)
-			FailOAuthSessionCommit(state, "Failed to save token to file")
+		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "meta", sessionProxyURL, record, "Failed to save token to file", false)
+		if !okSaved {
 			return
 		}
 
-		CompleteOAuthSession(state)
 		fmt.Printf("Authentication successful! Token saved to %s\n", savedPath)
 		fmt.Println("You can now use Meta services through this CLI")
 	}()
 
-	response := gin.H{"status": "ok", "url": authURL, "state": state, "flow": "device"}
-	if userCode := strings.TrimSpace(deviceFlow.UserCode); userCode != "" {
-		response["user_code"] = userCode
-	}
-	if deviceFlow.ExpiresIn > 0 {
-		response["expires_in"] = deviceFlow.ExpiresIn
-	} else {
-		response["expires_in"] = int(metaauth.MaxPollDuration / time.Second)
-	}
 	c.JSON(200, response)
 }
 
@@ -984,7 +1308,7 @@ func (h *Handler) requestKimiTokenWithDomain(c *gin.Context, domain string) {
 	cfg := h.oauthConfigWithProxy(sessionProxyURL)
 	state := fmt.Sprintf("%s-%d", statePrefix, time.Now().UnixNano())
 	// Initialize Kimi auth service
-	kimiAuth := kimi.NewKimiAuthWithDomain(cfg, domain)
+	kimiAuth := newKimiOAuthService(cfg, domain)
 
 	// Generate authorization URL
 	deviceFlow, errStartDeviceFlow := kimiAuth.StartDeviceFlow(ctx)
@@ -999,6 +1323,14 @@ func (h *Handler) requestKimiTokenWithDomain(c *gin.Context, domain string) {
 	}
 
 	RegisterOAuthSessionWithProxy(state, providerName, sessionProxyURL)
+	response := gin.H{"status": "ok", "url": authURL, "state": state, "flow": "device"}
+	if userCode := strings.TrimSpace(deviceFlow.UserCode); userCode != "" {
+		response["user_code"] = userCode
+	}
+	if deviceFlow.ExpiresIn > 0 {
+		response["expires_in"] = deviceFlow.ExpiresIn
+	}
+	bindOAuthSessionTarget(c, state, response)
 
 	go func() {
 		pollCtx, cancelPoll := context.WithCancel(ctx)
@@ -1056,29 +1388,15 @@ func (h *Handler) requestKimiTokenWithDomain(c *gin.Context, domain string) {
 				"domain":   domain,
 			},
 		}
-		applySessionProxyToAuthRecord(record, sessionProxyURL)
-		if errGuard := claimOAuthSessionCommit(state, providerName); errGuard != nil {
-			return
-		}
-		savedPath, errSave := h.saveTokenRecord(ctx, record)
-		if errSave != nil {
-			log.Errorf("Failed to save authentication tokens: %v", errSave)
-			FailOAuthSessionCommit(state, "Failed to save authentication tokens")
+		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, providerName, sessionProxyURL, record, "Failed to save authentication tokens", false)
+		if !okSaved {
 			return
 		}
 
 		fmt.Printf("Authentication successful! Token saved to %s\n", savedPath)
 		fmt.Printf("You can now use %s services through this CLI\n", displayName)
-		CompleteOAuthSession(state)
 	}()
 
-	response := gin.H{"status": "ok", "url": authURL, "state": state, "flow": "device"}
-	if userCode := strings.TrimSpace(deviceFlow.UserCode); userCode != "" {
-		response["user_code"] = userCode
-	}
-	if deviceFlow.ExpiresIn > 0 {
-		response["expires_in"] = deviceFlow.ExpiresIn
-	}
 	c.JSON(200, response)
 }
 
@@ -1136,60 +1454,7 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 		return
 	}
 	if session.Completed {
-		resp := gin.H{"status": "ok"}
-		if session.AuthID != "" {
-			resp["auth_id"] = session.AuthID
-			resp["saved"] = session.Saved
-			var adoptedAuth *coreauth.Auth
-			var adoptErr string
-			if h != nil && h.authManager != nil {
-				if candidate, okAuth := h.authManager.GetByID(session.AuthID); okAuth && candidate != nil {
-					if session.SavedGrantHash != "" {
-						if authGrantFingerprint(candidate) == session.SavedGrantHash ||
-							candidate.AdoptedGrantHash == session.SavedGrantHash {
-							adoptedAuth = candidate
-							if !session.Adopted {
-								oauthSessions.MarkAdopted(state, candidate.CredentialVersion, candidate.RegistrationEpoch)
-								session.Adopted = true
-								session.AdoptedVersion = candidate.CredentialVersion
-								session.AdoptedEpoch = candidate.RegistrationEpoch
-								session.AdoptError = ""
-							}
-						} else if session.Adopted {
-							adoptErr = "Credential was replaced in active runtime after login"
-						}
-					} else if session.Adopted {
-						if (session.AdoptedVersion == 0 && session.AdoptedEpoch == 0) ||
-							(candidate.RegistrationEpoch == session.AdoptedEpoch && candidate.CredentialVersion == session.AdoptedVersion) {
-							adoptedAuth = candidate
-						}
-					}
-				}
-			}
-			if adoptErr == "" {
-				adoptErr = session.AdoptError
-			}
-			if adoptedAuth != nil {
-				nowUTC := time.Now().UTC()
-				resp["adopted"] = true
-				resp["recovery_stage"] = adoptedAuth.RecoveryStageAt(nowUTC)
-				resp["renewal_state"] = adoptedAuth.RenewalStateAt(nowUTC)
-				resp["requires_sign_in"] = adoptedAuth.RequiresSignIn
-				resp["inference_verified"] = adoptedAuth.InferenceVerified
-				resp["renewal_verified"] = adoptedAuth.RenewalVerified
-				resp["quota_blocked"] = adoptedAuth.RecoveryStageAt(nowUTC) == coreauth.RecoveryStageQuotaBlocked
-			} else if session.Saved {
-				resp["adopted"] = false
-				resp["recovery_stage"] = coreauth.RecoveryStageCredentialSaved
-				if adoptErr != "" {
-					resp["adoption_error"] = adoptErr
-				}
-			}
-			if session.VerifyError != "" {
-				resp["verification_error"] = session.VerifyError
-			}
-		}
-		c.JSON(http.StatusOK, resp)
+		h.writeCompletedOAuthStatus(c, state, session)
 		return
 	}
 	if session.Status != "" {
@@ -1233,16 +1498,33 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 					return
 				}
 				records := pluginLoginPollAuthsWithProvider(host, provider, resp)
+				authDir := h.currentHandlerAuthDir()
+				for _, record := range records {
+					coreauth.NormalizePluginPersistFileName(authDir, record)
+				}
 				if len(records) == 0 {
 					FailOAuthSessionCommit(state, "Authentication failed")
 					c.JSON(http.StatusOK, gin.H{"status": "error", "error": "Authentication failed"})
 					return
 				}
-				if target, okTarget := GetOAuthSessionTarget(state); okTarget && target.AuthID != "" {
+				target, hasTarget := GetOAuthSessionTarget(state)
+				isTargeted := hasTarget && strings.TrimSpace(target.AuthID) != ""
+				if isTargeted {
 					if !applyPluginOAuthRecoveryTarget(target, provider, records) {
 						FailOAuthSessionCommit(state, "Authenticated account does not match target credential")
 						c.JSON(http.StatusOK, gin.H{"status": "error", "error": "Authenticated account does not match target credential"})
 						return
+					}
+					ctx = withTargetedOAuthSave(ctx)
+				}
+				var hadPrevAuth bool
+				var prevVersion uint64
+				var prevEpoch uint64
+				if isTargeted && len(records) == 1 && records[0] != nil && h != nil && h.authManager != nil {
+					if existing, okExisting := h.authManager.GetByID(records[0].ID); okExisting && existing != nil {
+						hadPrevAuth = true
+						prevVersion = existing.CredentialVersion
+						prevEpoch = existing.RegistrationEpoch
 					}
 				}
 				for _, record := range records {
@@ -1254,6 +1536,38 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 					c.JSON(http.StatusOK, gin.H{"status": "error", "error": "Failed to save authentication tokens"})
 					return
 				}
+				if isTargeted && len(records) == 1 && records[0] != nil {
+					record := records[0]
+					savedGrantHash := authGrantFingerprint(record)
+					var adopted bool
+					var adoptedVersion uint64
+					var adoptedEpoch uint64
+					var adoptErr string
+					if h != nil && h.authManager != nil {
+						if runtimeAuth, okRuntime := h.authManager.GetByID(record.ID); okRuntime && runtimeAuth != nil {
+							if authGrantFingerprint(runtimeAuth) == savedGrantHash || runtimeAuth.AdoptedGrantHash == savedGrantHash {
+								adopted = true
+								adoptedVersion = runtimeAuth.CredentialVersion
+								adoptedEpoch = runtimeAuth.RegistrationEpoch
+							} else {
+								adoptErr = "Credential saved to storage, but runtime did not adopt the new credential version"
+							}
+						} else {
+							adoptErr = "Credential saved to storage, but was not registered in active runtime"
+						}
+					}
+					var verifyErr string
+					if adopted && target.VerifyAfterLogin && h != nil && h.authManager != nil {
+						if _, errVerify := h.authManager.VerifyInference(ctx, record.ID, target.VerifyModel); errVerify != nil {
+							verifyErr = coreauth.SanitizeRenewalMessage(errVerify.Error())
+						}
+					}
+					CompleteOAuthSessionWithOutcome(state, record.ID, savedGrantHash, true, adopted, hadPrevAuth, prevVersion, prevEpoch, adoptedVersion, adoptedEpoch, adoptErr, verifyErr)
+					if completedSession, okSession := oauthSessions.Get(state); okSession {
+						h.writeCompletedOAuthStatus(c, state, completedSession)
+						return
+					}
+				}
 				CompleteOAuthSession(state)
 				c.JSON(http.StatusOK, gin.H{"status": "ok"})
 				return
@@ -1264,6 +1578,63 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "wait"})
+}
+
+func (h *Handler) writeCompletedOAuthStatus(c *gin.Context, state string, session oauthSession) {
+	resp := gin.H{"status": "ok"}
+	if session.AuthID != "" {
+		resp["auth_id"] = session.AuthID
+		resp["saved"] = session.Saved
+		var adoptedAuth *coreauth.Auth
+		var adoptErr string
+		if h != nil && h.authManager != nil {
+			if candidate, okAuth := h.authManager.GetByID(session.AuthID); okAuth && candidate != nil {
+				if session.SavedGrantHash != "" {
+					if authGrantFingerprint(candidate) == session.SavedGrantHash ||
+						candidate.AdoptedGrantHash == session.SavedGrantHash {
+						adoptedAuth = candidate
+						if !session.Adopted {
+							oauthSessions.MarkAdopted(state, candidate.CredentialVersion, candidate.RegistrationEpoch)
+							session.Adopted = true
+							session.AdoptedVersion = candidate.CredentialVersion
+							session.AdoptedEpoch = candidate.RegistrationEpoch
+							session.AdoptError = ""
+						}
+					} else if session.Adopted {
+						adoptErr = "Credential was replaced in active runtime after login"
+					}
+				} else if session.Adopted {
+					if (session.AdoptedVersion == 0 && session.AdoptedEpoch == 0) ||
+						(candidate.RegistrationEpoch == session.AdoptedEpoch && candidate.CredentialVersion == session.AdoptedVersion) {
+						adoptedAuth = candidate
+					}
+				}
+			}
+		}
+		if adoptErr == "" {
+			adoptErr = session.AdoptError
+		}
+		if adoptedAuth != nil {
+			nowUTC := time.Now().UTC()
+			resp["adopted"] = true
+			resp["recovery_stage"] = adoptedAuth.RecoveryStageAt(nowUTC)
+			resp["renewal_state"] = adoptedAuth.RenewalStateAt(nowUTC)
+			resp["requires_sign_in"] = adoptedAuth.RequiresSignIn
+			resp["inference_verified"] = adoptedAuth.InferenceVerified
+			resp["renewal_verified"] = adoptedAuth.RenewalVerified
+			resp["quota_blocked"] = adoptedAuth.RecoveryStageAt(nowUTC) == coreauth.RecoveryStageQuotaBlocked
+		} else if session.Saved {
+			resp["adopted"] = false
+			resp["recovery_stage"] = coreauth.RecoveryStageCredentialSaved
+			if adoptErr != "" {
+				resp["adoption_error"] = adoptErr
+			}
+		}
+		if session.VerifyError != "" {
+			resp["verification_error"] = session.VerifyError
+		}
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func writePluginPollFailureStatus(c *gin.Context, state, message string) {
@@ -1323,10 +1694,12 @@ func pluginLoginPollAuthsWithProvider(host *pluginhost.Host, provider string, re
 			authData.Provider = trimmedSessionProvider
 		}
 		effectivePortal := trimmedSessionProvider
+		hasExplicitHint := false
 		for _, key := range []string{"oauth_provider", "portal"} {
 			if authData.Attributes != nil {
 				if v := strings.ToLower(strings.TrimSpace(authData.Attributes[key])); v != "" {
 					effectivePortal = v
+					hasExplicitHint = true
 					break
 				}
 			}
@@ -1334,24 +1707,34 @@ func pluginLoginPollAuthsWithProvider(host *pluginhost.Host, provider string, re
 				if raw, ok := authData.Metadata[key].(string); ok {
 					if v := strings.ToLower(strings.TrimSpace(raw)); v != "" {
 						effectivePortal = v
+						hasExplicitHint = true
 						break
 					}
 				}
 			}
 		}
-		if effectivePortal != "" && !strings.EqualFold(strings.TrimSpace(authData.Provider), effectivePortal) {
+		if !hasExplicitHint && ojson.ValidBytes(authData.StorageJSON) {
+			for _, key := range []string{"oauth_provider", "portal"} {
+				value := ojson.GetBytes(authData.StorageJSON, key)
+				if value.Type == ojson.String {
+					if hint := strings.ToLower(strings.TrimSpace(value.String())); hint != "" {
+						effectivePortal = hint
+						hasExplicitHint = true
+						break
+					}
+				}
+			}
+		}
+		isMultiEntry := host.HasMultipleAuthProviders(effectivePortal) || host.HasMultipleAuthProviders(authData.Provider)
+		if effectivePortal != "" && (!strings.EqualFold(strings.TrimSpace(authData.Provider), effectivePortal) || hasExplicitHint || isMultiEntry) {
 			if authData.Metadata == nil {
 				authData.Metadata = make(map[string]any)
 			}
-			if _, exists := authData.Metadata["oauth_provider"]; !exists {
-				authData.Metadata["oauth_provider"] = effectivePortal
-			}
+			authData.Metadata["oauth_provider"] = effectivePortal
 			if authData.Attributes == nil {
 				authData.Attributes = make(map[string]string)
 			}
-			if strings.TrimSpace(authData.Attributes["oauth_provider"]) == "" {
-				authData.Attributes["oauth_provider"] = effectivePortal
-			}
+			authData.Attributes["oauth_provider"] = effectivePortal
 		}
 		record := host.AuthDataToCoreAuth(authData, "", "")
 		if record == nil {
@@ -1362,26 +1745,80 @@ func pluginLoginPollAuthsWithProvider(host *pluginhost.Host, provider string, re
 	return records
 }
 
+var authIdentityAccountIDKeys = []string{"account_id", "account_uuid", "sub", "user_id", "user_name"}
+
 func authIdentityEmailAndAccountID(auth *coreauth.Auth) (email string, accountID string) {
 	if auth == nil {
 		return "", ""
 	}
 	if auth.Metadata != nil {
-		accountID, _ = auth.Metadata["account_id"].(string)
+		for _, key := range authIdentityAccountIDKeys {
+			if raw, ok := auth.Metadata[key].(string); ok {
+				if trimmed := strings.TrimSpace(raw); trimmed != "" {
+					accountID = trimmed
+					break
+				}
+			}
+		}
 	}
-	if strings.TrimSpace(accountID) == "" && auth.Attributes != nil {
-		accountID = auth.Attributes["account_id"]
+	if accountID == "" && auth.Attributes != nil {
+		for _, key := range authIdentityAccountIDKeys {
+			if trimmed := strings.TrimSpace(auth.Attributes[key]); trimmed != "" {
+				accountID = trimmed
+				break
+			}
+		}
 	}
-	accountID = strings.TrimSpace(accountID)
 	email = strings.TrimSpace(authEmail(auth))
+	if auth.Storage != nil {
+		switch storage := auth.Storage.(type) {
+		case *codex.CodexTokenStorage:
+			if storage != nil {
+				if accountID == "" {
+					accountID = strings.TrimSpace(storage.AccountID)
+				}
+				if email == "" {
+					email = strings.TrimSpace(storage.Email)
+				}
+			}
+		case *claude.ClaudeTokenStorage:
+			if storage != nil {
+				if accountID == "" {
+					accountID = strings.TrimSpace(storage.AccountUUID)
+				}
+				if email == "" {
+					email = strings.TrimSpace(storage.Email)
+				}
+			}
+		case *xaiauth.TokenStorage:
+			if storage != nil {
+				if accountID == "" {
+					accountID = strings.TrimSpace(storage.Subject)
+				}
+				if email == "" {
+					email = strings.TrimSpace(storage.Email)
+				}
+			}
+		case *metaauth.MetaTokenStorage:
+			if storage != nil && email == "" {
+				email = strings.TrimSpace(storage.Email)
+			}
+		}
+	}
 	if (accountID == "" || email == "") && auth.Storage != nil {
 		if rawer, ok := auth.Storage.(interface{ RawJSON() []byte }); ok {
 			if raw := rawer.RawJSON(); len(raw) > 0 {
 				var rawMap map[string]any
 				if json.Unmarshal(raw, &rawMap) == nil {
 					if accountID == "" {
-						rawAcc, _ := rawMap["account_id"].(string)
-						accountID = strings.TrimSpace(rawAcc)
+						for _, key := range authIdentityAccountIDKeys {
+							if rawAcc, okAcc := rawMap[key].(string); okAcc {
+								if trimmed := strings.TrimSpace(rawAcc); trimmed != "" {
+									accountID = trimmed
+									break
+								}
+							}
+						}
 					}
 					if email == "" {
 						rawEmail, _ := rawMap["email"].(string)
@@ -1394,37 +1831,51 @@ func authIdentityEmailAndAccountID(auth *coreauth.Auth) (email string, accountID
 	return email, accountID
 }
 
+func authIdentityOrganizationID(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if auth.Metadata != nil {
+		if raw, ok := auth.Metadata["organization_uuid"].(string); ok {
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	if auth.Attributes != nil {
+		if trimmed := strings.TrimSpace(auth.Attributes["organization_uuid"]); trimmed != "" {
+			return trimmed
+		}
+	}
+	if storage, ok := auth.Storage.(*claude.ClaudeTokenStorage); ok && storage != nil {
+		if trimmed := strings.TrimSpace(storage.OrganizationUUID); trimmed != "" {
+			return trimmed
+		}
+	}
+	if auth.Storage != nil {
+		if rawer, ok := auth.Storage.(interface{ RawJSON() []byte }); ok {
+			if raw := rawer.RawJSON(); len(raw) > 0 {
+				var rawMap map[string]any
+				if json.Unmarshal(raw, &rawMap) == nil {
+					if rawOrg, okOrg := rawMap["organization_uuid"].(string); okOrg {
+						if trimmed := strings.TrimSpace(rawOrg); trimmed != "" {
+							return trimmed
+						}
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func applyPluginOAuthRecoveryTarget(target oauthRecoveryTarget, provider string, records []*coreauth.Auth) bool {
 	if len(records) != 1 || records[0] == nil {
 		return false
 	}
 	record := records[0]
-	gotEmail, gotAccountID := authIdentityEmailAndAccountID(record)
-	candidateFileName := firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID))
-
-	if !matchesOAuthRecoveryTarget(target, gotEmail, gotAccountID, candidateFileName) {
+	if !applyOAuthRecoveryTargetToRecord(target, record) {
 		return false
-	}
-
-	record.ID = target.AuthID
-	targetFileName := strings.TrimSpace(target.FileName)
-	if targetFileName == "" {
-		targetFileName = target.AuthID
-	}
-	targetPath := strings.TrimSpace(target.Path)
-	if targetPath == "" && strings.ContainsAny(target.AuthID, "/\\") {
-		targetFileName = target.AuthID
-	}
-	record.FileName = targetFileName
-	if record.Attributes == nil {
-		record.Attributes = make(map[string]string)
-	}
-	if targetPath != "" {
-		record.Attributes[coreauth.AttributePath] = targetPath
-		record.Attributes[coreauth.AttributeSource] = targetPath
-	} else {
-		delete(record.Attributes, coreauth.AttributePath)
-		record.Attributes[coreauth.AttributeSource] = targetFileName
 	}
 	if trimmedProvider := strings.ToLower(strings.TrimSpace(provider)); trimmedProvider != "" {
 		if record.Metadata == nil {
@@ -1461,7 +1912,7 @@ func (h *Handler) candidatePluginRecordPath(record *coreauth.Auth) string {
 			return p
 		}
 	}
-	name := firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID))
+	name := coreauth.EnsureAuthJSONFileName(firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID)))
 	if name == "" {
 		return ""
 	}
@@ -1548,9 +1999,129 @@ func jsonPayloadsEqualOrBytesEqual(left, right []byte) bool {
 
 var errPluginRollbackSuperseded = errors.New("plugin login rollback superseded")
 
+const maxPluginRollbackSymlinkDepth = 40
+
+func splitRawPathParentAndBase(rawPath string) (parent, base string, ok bool) {
+	if rawPath == "" || os.IsPathSeparator(rawPath[len(rawPath)-1]) {
+		return "", "", false
+	}
+	volLen := len(filepath.VolumeName(rawPath))
+	sepIdx := -1
+	for i := len(rawPath) - 1; i >= volLen; i-- {
+		if os.IsPathSeparator(rawPath[i]) {
+			sepIdx = i
+			break
+		}
+	}
+	if sepIdx < volLen {
+		base = rawPath[volLen:]
+		if base == "" || base == "." || base == ".." {
+			return "", "", false
+		}
+		if volLen > 0 {
+			return rawPath[:volLen] + ".", base, true
+		}
+		return ".", base, true
+	}
+	base = rawPath[sepIdx+1:]
+	if base == "" || base == "." || base == ".." {
+		return "", "", false
+	}
+	return rawPath[:sepIdx+1], base, true
+}
+
+func resolveParentThenJoinBase(baseDir, rawPath string) (string, error) {
+	rawParent, base, ok := splitRawPathParentAndBase(rawPath)
+	if !ok {
+		return "", fmt.Errorf("invalid rollback target path %q", rawPath)
+	}
+	candidateParent := rawParent
+	if !filepath.IsAbs(rawPath) && len(filepath.VolumeName(rawPath)) == 0 && !os.IsPathSeparator(rawPath[0]) {
+		if baseDir == "" {
+			baseDir = "."
+		}
+		if rawParent == "." {
+			candidateParent = baseDir
+		} else if os.IsPathSeparator(baseDir[len(baseDir)-1]) {
+			candidateParent = baseDir + rawParent
+		} else {
+			candidateParent = baseDir + string(os.PathSeparator) + rawParent
+		}
+	}
+	resolvedParent, errParent := filepath.EvalSymlinks(candidateParent)
+	if errParent != nil {
+		return "", errParent
+	}
+	parentInfo, errStat := os.Stat(resolvedParent)
+	if errStat != nil {
+		return "", errStat
+	}
+	if !parentInfo.IsDir() {
+		return "", fmt.Errorf("parent path %q is not a directory", resolvedParent)
+	}
+	return filepath.Join(resolvedParent, base), nil
+}
+
+func resolvePluginRollbackTargetPath(diskPath string) (string, error) {
+	info, errLstat := os.Lstat(diskPath)
+	if errLstat != nil {
+		if os.IsNotExist(errLstat) {
+			if resolved, errParent := resolveParentThenJoinBase("", diskPath); errParent == nil {
+				return resolved, nil
+			}
+			return diskPath, nil
+		}
+		return "", errLstat
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		if resolved, errParent := resolveParentThenJoinBase("", diskPath); errParent == nil {
+			return resolved, nil
+		}
+		return diskPath, nil
+	}
+	resolved, errEval := filepath.EvalSymlinks(diskPath)
+	if errEval == nil {
+		return resolved, nil
+	}
+	if !os.IsNotExist(errEval) {
+		return "", errEval
+	}
+
+	current, errInit := resolveParentThenJoinBase("", diskPath)
+	if errInit != nil {
+		return "", errInit
+	}
+	for depth := 0; depth < maxPluginRollbackSymlinkDepth; depth++ {
+		stepInfo, errStep := os.Lstat(current)
+		if errStep != nil {
+			if os.IsNotExist(errStep) {
+				return current, nil
+			}
+			return "", errStep
+		}
+		if stepInfo.Mode()&os.ModeSymlink == 0 {
+			return current, nil
+		}
+		linkTarget, errReadlink := os.Readlink(current)
+		if errReadlink != nil {
+			return "", errReadlink
+		}
+		nextPath, errNext := resolveParentThenJoinBase(filepath.Dir(current), linkTarget)
+		if errNext != nil {
+			return "", errNext
+		}
+		current = nextPath
+	}
+	return "", fmt.Errorf("too many symbolic links resolving %s", diskPath)
+}
+
 func (h *Handler) restoreOverwrittenPluginRecord(ctx context.Context, rb savedPluginRecordRollback, diskPath string) {
+	diskPath = strings.TrimSpace(diskPath)
 	if diskPath != "" && len(rb.prevDiskBytes) > 0 {
-		if errWrite := os.WriteFile(diskPath, rb.prevDiskBytes, 0o600); errWrite != nil {
+		targetPath, errResolve := resolvePluginRollbackTargetPath(diskPath)
+		if errResolve != nil {
+			log.WithError(errResolve).WithField("path", diskPath).Warn("failed to restore overwritten plugin auth token")
+		} else if errWrite := misc.WriteFileAtomic(targetPath, rb.prevDiskBytes, 0o600); errWrite != nil {
 			log.WithError(errWrite).WithField("path", diskPath).Warn("failed to restore overwritten plugin auth token")
 		}
 	}
@@ -1612,8 +2183,8 @@ func (h *Handler) restoreOverwrittenPluginRecord(ctx context.Context, rb savedPl
 			}
 		}
 	}
-	if len(rb.prevDiskBytes) > 0 && h.pluginHost != nil {
-		if restored := h.pluginHost.AuthDataToCoreAuth(pluginapi.AuthData{
+	if host := h.pluginHostSnapshot(); len(rb.prevDiskBytes) > 0 && host != nil {
+		if restored := host.AuthDataToCoreAuth(pluginapi.AuthData{
 			Provider:    restoreRecord.Provider,
 			ID:          restoreRecord.ID,
 			FileName:    restoreRecord.FileName,
@@ -1769,6 +2340,119 @@ func (h *Handler) rollbackSavedPluginLoginRecords(ctx context.Context, rollbacks
 			h.removeAuthsForPath(ctx, savedPath, savedPath)
 		}
 	}
+}
+
+// RequestGoogleUltraToken initiates the Google AI Ultra OAuth flow with PKCE and RFC 9449 DPoP.
+func (h *Handler) RequestGoogleUltraToken(c *gin.Context) {
+	ctx := context.Background()
+	ctx = PopulateAuthContext(ctx, c)
+
+	fmt.Println("Initializing Google AI Ultra authentication...")
+
+	sessionProxyURL := oauthSessionProxyURLFromContext(c)
+	cfg := h.oauthConfigWithProxy(sessionProxyURL)
+	state, errState := misc.GenerateRandomState()
+	if errState != nil {
+		log.Errorf("Failed to generate state parameter: %v", errState)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
+		return
+	}
+	login, errLogin := sdkAuth.BeginBrowserLogin(ctx, cfg, "google-ultra", state, cfg != nil && googleultra.ShouldForceReconsent(cfg.AuthDir))
+	if errLogin != nil {
+		if errors.Is(errLogin, sdkAuth.ErrLoginNotConfigured) {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": errLogin.Error()})
+		} else {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization URL"})
+		}
+		return
+	}
+	RegisterOAuthSessionWithProxy(state, "google-ultra", sessionProxyURL)
+	respPayload := gin.H{"status": "ok", "url": login.URL, "state": state, "expires_in": int(login.Lifetime.Seconds())}
+	bindOAuthSessionTarget(c, state, respPayload)
+
+	isWebUI := isWebUIRequest(c)
+	var forwarder *callbackForwarder
+	if isWebUI {
+		targetURL, errTarget := h.managementCallbackURL("/google-ultra/callback")
+		if errTarget != nil {
+			CancelOAuthSession(state)
+			log.WithError(errTarget).Error("failed to compute google-ultra callback target")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
+			return
+		}
+		var errStart error
+		if forwarder, errStart = startCallbackForwarder(googleultra.CallbackPort, "google-ultra", targetURL); errStart != nil {
+			CancelOAuthSession(state)
+			log.WithError(errStart).Error("failed to start google-ultra callback forwarder")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start callback server"})
+			return
+		}
+	}
+
+	go func() {
+		if isWebUI {
+			defer stopCallbackForwarderInstance(googleultra.CallbackPort, forwarder)
+		}
+
+		waitFile := filepath.Join(cfg.AuthDir, fmt.Sprintf(".oauth-google-ultra-%s.oauth", state))
+		defer func() {
+			if errRemove := os.Remove(waitFile); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+				log.Warn("Failed to clean up Google AI Ultra OAuth callback file")
+			}
+		}()
+
+		deadline := time.Now().Add(login.Lifetime)
+		var authCode string
+		for {
+			if !IsOAuthSessionPending(state, "google-ultra") {
+				return
+			}
+			if time.Now().After(deadline) {
+				log.Error("google-ultra oauth flow timed out")
+				SetOAuthSessionError(state, "OAuth flow timed out")
+				return
+			}
+			if data, errReadFile := os.ReadFile(waitFile); errReadFile == nil {
+				var payload map[string]string
+				_ = json.Unmarshal(data, &payload)
+				_ = os.Remove(waitFile)
+				if errStr := strings.TrimSpace(payload["error"]); errStr != "" {
+					SetOAuthSessionError(state, "Authentication failed")
+					return
+				}
+				if payloadState := strings.TrimSpace(payload["state"]); payloadState != "" && payloadState != state {
+					log.Errorf("google-ultra authentication failed: state mismatch")
+					SetOAuthSessionError(state, "Authentication failed: state mismatch")
+					return
+				}
+				authCode = strings.TrimSpace(payload["code"])
+				if authCode == "" {
+					log.Error("google-ultra authentication failed: code not found")
+					SetOAuthSessionError(state, "Authentication failed: code not found")
+					return
+				}
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+
+		record, errExchange := sdkAuth.CompleteBrowserLogin(ctx, cfg, login.SessionProvider, state, authCode, login.SessionData, nil)
+		if errExchange != nil {
+			if errors.Is(errExchange, googleultra.ErrScopeMissing) || errors.Is(errExchange, googleultra.ErrMissingRefreshToken) {
+				googleultra.MarkReconsentRequired(cfg.AuthDir)
+			}
+			log.Error("google-ultra token exchange failed")
+			SetOAuthSessionError(state, "Failed to exchange token")
+			return
+		}
+		googleultra.ClearReconsentRequired(cfg.AuthDir)
+
+		if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "google-ultra", sessionProxyURL, record, "Failed to save token to file", false); okSaved {
+			fmt.Println("Google AI Ultra authentication successful")
+		}
+	}()
+
+	c.JSON(http.StatusOK, respPayload)
 }
 
 // PopulateAuthContext extracts request info and adds it to the context

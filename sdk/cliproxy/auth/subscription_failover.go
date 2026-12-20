@@ -122,13 +122,18 @@ func quotaRetryFromContext(ctx context.Context) subscriptionRetry {
 	return retry
 }
 
-func (m *Manager) subscriptionRetryEnabled() bool {
+func (m *Manager) subscriptionRetryEnabled(provider string) bool {
+	// A Codex continuity scheduler owns pre-output recovery. Starting the
+	// separate subscription retry here would bypass its terminal decision.
+	if provider == "codex" && m.snapshotSchedulerContinuity() != nil {
+		return false
+	}
 	return !m.HomeEnabled() && m.hasPluginScheduler()
 }
 
 func (m *Manager) beginSubscriptionRetry(ctx context.Context, provider, authID string, opts cliproxyexecutor.Options, err error) (context.Context, error) {
 	state := quotaTracking(ctx)
-	if state == nil || !isSubscriptionQuotaError(provider, err) || !m.subscriptionRetryEnabled() {
+	if state == nil || !isSubscriptionQuotaError(provider, err) || !m.subscriptionRetryEnabled(provider) {
 		return ctx, nil
 	}
 	if state.output.Load() != outputUnwritten || pinnedAuthIDFromMetadata(opts.Metadata) != "" ||

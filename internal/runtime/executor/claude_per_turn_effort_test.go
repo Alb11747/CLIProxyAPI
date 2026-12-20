@@ -231,8 +231,9 @@ func TestClaudeExecutor_PerTurnEffortToggle(t *testing.T) {
 				}
 				if !enabled {
 					assertPerTurnEffortDirectives(t, final, map[int]string{})
-					if strings.Contains(betas[2], claudePerTurnControlBeta) {
-						t.Fatalf("disabled toggle added %s: %q", claudePerTurnControlBeta, betas[2])
+					// The base CLI profile also uses this beta independently of per-message directives.
+					if strings.Contains(betas[2], claudePerTurnControlBeta) != claudeIncludePerTurnControl(final, nil) {
+						t.Fatalf("disabled toggle changed native %s: %q", claudePerTurnControlBeta, betas[2])
 					}
 					return
 				}

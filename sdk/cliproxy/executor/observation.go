@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexfunding"
 	"sync/atomic"
 )
 
@@ -16,7 +17,7 @@ func WithRequestExecutionID(ctx context.Context, requestID string) context.Conte
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx = context.WithValue(ctx, selectionAttemptCounterKey{}, &atomic.Int64{})
+	ctx = context.WithValue(codexfunding.NewLifecycle(ctx), selectionAttemptCounterKey{}, &atomic.Int64{})
 	ctx = context.WithValue(ctx, selectionAttemptKey{}, 0)
 	return context.WithValue(ctx, requestExecutionIDKey{}, requestID)
 }
@@ -39,7 +40,7 @@ func WithSelectionAttemptTracker(ctx context.Context) context.Context {
 	if _, ok := ctx.Value(selectionAttemptCounterKey{}).(*atomic.Int64); ok {
 		return ctx
 	}
-	return context.WithValue(ctx, selectionAttemptCounterKey{}, &atomic.Int64{})
+	return context.WithValue(codexfunding.NewLifecycle(ctx), selectionAttemptCounterKey{}, &atomic.Int64{})
 }
 
 // NextSelectionAttempt snapshots a one-based credential-selection ordinal.
@@ -47,7 +48,7 @@ func WithSelectionAttemptTracker(ctx context.Context) context.Context {
 func NextSelectionAttempt(ctx context.Context) context.Context {
 	ctx = WithSelectionAttemptTracker(ctx)
 	counter := ctx.Value(selectionAttemptCounterKey{}).(*atomic.Int64)
-	return context.WithValue(ctx, selectionAttemptKey{}, int(counter.Add(1)))
+	return codexfunding.NewSelection(context.WithValue(ctx, selectionAttemptKey{}, int(counter.Add(1))))
 }
 
 // SelectionAttempt returns zero when no credential selection has been observed.

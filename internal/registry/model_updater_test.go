@@ -26,7 +26,8 @@ func TestCodexDisplayNamesSurviveCatalogRefresh(t *testing.T) {
 		{ID: "custom-sol", DisplayName: "GPT 6.1 Sol"},
 	}
 	want := []string{"GPT-6.1-Sol", "GPT-6-Astra", "GPT-6-Sol", "GPT-6-Luna", "GPT-5.6-Sol", "GPT-5.6-Terra", "GPT-5.6-Luna", "GPT-5.5", "GPT 6.1 Sol"}
-	catalog := &staticModelsJSON{CodexFree: legacy, CodexTeam: legacy, CodexPlus: legacy, CodexPro: legacy, Devin: legacy}
+	catalog := &staticModelsJSON{Devin: legacy}
+	catalog.CodexFree, catalog.CodexTeam, catalog.CodexPlus, catalog.CodexPro = legacy, legacy, legacy, legacy
 	data, err := json.Marshal(catalog)
 	if err != nil {
 		t.Fatal(err)
@@ -34,7 +35,7 @@ func TestCodexDisplayNamesSurviveCatalogRefresh(t *testing.T) {
 	for _, source := range []string{"startup", "refresh"} {
 		t.Run(source, func(t *testing.T) {
 			if source == "startup" {
-				if err := loadModelsFromBytes(data, "test"); err != nil {
+				if _, err := publishCatalogBytes(data); err != nil {
 					t.Fatal(err)
 				}
 			} else if changed, err := publishCatalogBytes(data); err != nil || len(changed) != 0 {
@@ -45,6 +46,8 @@ func TestCodexDisplayNamesSurviveCatalogRefresh(t *testing.T) {
 				for i, model := range models {
 					expected := *legacy[i]
 					expected.DisplayName = want[i]
+					// The catalog loader also derives the configuration-update flag.
+					expected.SupportConfigurationUpdate = model.SupportConfigurationUpdate
 					if !reflect.DeepEqual(model, &expected) {
 						t.Errorf("model %s = %+v, want %+v", model.ID, model, expected)
 					}
@@ -72,12 +75,9 @@ func TestCodexDisplayNamesSurviveCatalogRefresh(t *testing.T) {
 }
 
 func TestDetectChangedProviders_CodexConfigurationUpdate(t *testing.T) {
-	oldData := &staticModelsJSON{
-		CodexFree: []*ModelInfo{{ID: "gpt-6-luna"}},
-	}
-	newData := &staticModelsJSON{
-		CodexFree: []*ModelInfo{{ID: "gpt-6-luna", SupportConfigurationUpdate: true}},
-	}
+	oldData, newData := &staticModelsJSON{}, &staticModelsJSON{}
+	oldData.CodexFree = []*ModelInfo{{ID: "gpt-6-luna"}}
+	newData.CodexFree = []*ModelInfo{{ID: "gpt-6-luna", SupportConfigurationUpdate: true}}
 
 	changed := detectChangedProviders(oldData, newData)
 	if len(changed) != 1 || changed[0] != "codex" {

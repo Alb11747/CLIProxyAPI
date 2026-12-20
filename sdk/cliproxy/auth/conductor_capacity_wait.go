@@ -54,6 +54,9 @@ func WithClaudeCapacityKeepAlive(ctx context.Context) context.Context {
 
 // AllowOrdinaryClaudeKeepAlive resolves the route outside local Claude retries.
 func AllowOrdinaryClaudeKeepAlive(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
 	if state, _ := ctx.Value(claudeKeepAliveKey{}).(*claudeKeepAlive); state != nil {
 		state.allowOrdinary.Store(true)
 	}
@@ -62,6 +65,9 @@ func AllowOrdinaryClaudeKeepAlive(ctx context.Context) {
 // AllowClaudeCapacityKeepAlive permits the ordinary keepalive for other routes
 // and the long-hold keepalive for local Claude scheduling.
 func AllowClaudeCapacityKeepAlive(ctx context.Context) bool {
+	if ctx == nil {
+		return true
+	}
 	state, _ := ctx.Value(claudeKeepAliveKey{}).(*claudeKeepAlive)
 	if state == nil || state.allowOrdinary.Load() {
 		return true
@@ -423,7 +429,7 @@ func (m *Manager) capacityCooldown(ctx context.Context, w *capacityWait, routeMo
 	var earliest capacityCooldown
 	for _, auth := range m.List() {
 		if auth == nil || executorKeyFromAuth(auth) != w.provider ||
-			(pinnedAuthID != "" && auth.ID != pinnedAuthID) || !eligibility.allows(auth) ||
+			(pinnedAuthID != "" && auth.ID != pinnedAuthID) || !eligibility.allows(auth, routeModel) ||
 			!m.authSupportsRouteModel(reg, auth, routeModel) {
 			continue
 		}

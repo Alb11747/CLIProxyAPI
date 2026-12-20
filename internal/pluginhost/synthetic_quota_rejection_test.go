@@ -23,7 +23,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestSchedulerSyntheticQuotaRejection(t *testing.T) {
+func TestForkSchedulerSyntheticQuotaRejection(t *testing.T) {
 	for _, streaming := range []bool{false, true} {
 		name := "decodes snake_case"
 		result := json.RawMessage(`{
@@ -92,7 +92,7 @@ func TestSchedulerSyntheticQuotaRejection(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, req)
-			checkSchedulerQuotaResponse(t, w.Code, w.Header().Get("Retry-After"), w.Body.String())
+			checkForkSchedulerQuotaResponse(t, w.Code, w.Header().Get("Retry-After"), w.Body.String())
 			if picks.Load() != 1 || sent.Load() != 0 {
 				t.Fatalf("HTTP: picks=%d upstream calls=%d, want 1 and 0", picks.Load(), sent.Load())
 			}
@@ -122,7 +122,7 @@ func TestSchedulerSyntheticQuotaRejection(t *testing.T) {
 				t.Fatal(errRead)
 			}
 			msg := string(frame)
-			checkSchedulerQuotaResponse(t, int(gjson.Get(msg, "status").Int()), gjson.Get(msg, "headers.Retry-After").String(), msg)
+			checkForkSchedulerQuotaResponse(t, int(gjson.Get(msg, "status").Int()), gjson.Get(msg, "headers.Retry-After").String(), msg)
 			if picks.Load() != 2 || sent.Load() != 0 {
 				t.Fatalf("HTTP then WebSocket: picks=%d upstream calls=%d, want 2 and 0", picks.Load(), sent.Load())
 			}
@@ -130,7 +130,7 @@ func TestSchedulerSyntheticQuotaRejection(t *testing.T) {
 	}
 }
 
-func checkSchedulerQuotaResponse(t *testing.T, status int, retryAfter, body string) {
+func checkForkSchedulerQuotaResponse(t *testing.T, status int, retryAfter, body string) {
 	t.Helper()
 	if status != http.StatusTooManyRequests || retryAfter != "3600" ||
 		gjson.Get(body, "error.code").String() != "usage_limit_reached" ||
