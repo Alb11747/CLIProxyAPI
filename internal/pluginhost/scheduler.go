@@ -49,6 +49,12 @@ func (h *Host) PickAuth(ctx context.Context, req pluginapi.SchedulerPickRequest)
 			continue
 		}
 
+		// Check the normalized code but the original status. Neither a default
+		// 503 nor a different scheduler may claim the router's hold semantics.
+		if strings.TrimSpace(resp.RejectCode) == pluginapi.ClaudeRouterHoldCode &&
+			(record.id != codexfunding.RouterID || !resp.Reject || resp.RejectHTTPStatus != http.StatusServiceUnavailable) {
+			resp.RejectCode = "auth_unavailable"
+		}
 		normalized, valid, reason := normalizeSchedulerResponse(resp, subReq)
 		if !valid {
 			log.WithField("plugin_id", record.id).Warnf("pluginhost: scheduler returned invalid response: %s", reason)
@@ -769,7 +775,7 @@ func normalizeSchedulerResponse(resp pluginapi.SchedulerPickResponse, req plugin
 		}
 		resp.RejectHTTPStatus = normalizeSchedulerRejectHTTPStatus(resp.RejectHTTPStatus)
 		resp.RejectRetryAfterSeconds = normalizeSchedulerRejectRetryAfterSeconds(resp.RejectRetryAfterSeconds)
-		resp.RejectBody = normalizeSchedulerRejectBody(resp.RejectBody)
+		resp.RejectBody = normalizeSchedulerRejectBody(resp.RejectBody, resp.Handled && resp.RejectCode == pluginapi.ClaudeRouterHoldCode && resp.RejectHTTPStatus == http.StatusServiceUnavailable)
 		resp.ExcludeCandidates = nil
 		return resp, true, ""
 	}
@@ -810,7 +816,7 @@ func normalizeSchedulerRejectRetryAfterSeconds(seconds int) int {
 	return seconds
 }
 
-func normalizeSchedulerRejectBody(raw json.RawMessage) json.RawMessage {
+func normalizeSchedulerRejectBody(raw json.RawMessage, preserve bool) json.RawMessage {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
 		return nil
@@ -818,6 +824,12 @@ func normalizeSchedulerRejectBody(raw json.RawMessage) json.RawMessage {
 	parsed := ojson.ParseBytes(trimmed)
 	if !parsed.IsObject() {
 		return nil
+	}
+	if preserve {
+		if !ojson.ValidBytes(raw) {
+			return nil
+		}
+		return bytes.Clone(raw)
 	}
 	var compact bytes.Buffer
 	if errCompact := json.Compact(&compact, trimmed); errCompact == nil {

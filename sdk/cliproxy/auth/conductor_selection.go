@@ -1789,6 +1789,9 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 	}
 	if resp.Reject {
 		rejectCode := strings.TrimSpace(resp.RejectCode)
+		if rejectCode == pluginapi.ClaudeRouterHoldCode && (len(req.Providers) != 1 || req.Providers[0] != "claude" || resp.RejectHTTPStatus != http.StatusServiceUnavailable) {
+			rejectCode = "auth_unavailable"
+		}
 		if rejectCode == "" {
 			rejectCode = "auth_unavailable"
 		}

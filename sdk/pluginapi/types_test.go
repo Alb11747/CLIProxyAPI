@@ -1669,3 +1669,28 @@ func TestSessionBindingRestoreTypesJSONRoundTrip(t *testing.T) {
 		t.Fatalf("decoded rel = %+v, want %+v", gotRel, rel)
 	}
 }
+
+func TestClaudeRouterHoldWireBody(t *testing.T) {
+	const formatted = `{
+ "error": { "type": "quota_admission_limited", "message": "[router_hold=h1]" },
+ "router_hold": "h1", "waits": [ { "generation": 7 } ]
+}`
+	const compact = `{"error":{"type":"quota_admission_limited","message":"[router_hold=h1]"},"router_hold":"h1","waits":[{"generation":7}]}`
+	for _, tc := range []struct{ name, prefix, body, want string }{
+		{"snake case", `{"handled":true,"reject":true,"reject_code":"claude_router_hold","reject_http_status":503,"reject_body":`, formatted, formatted},
+		{"Go fields", `{"Handled":true,"Reject":true,"RejectCode":"claude_router_hold","RejectHTTPStatus":503,"RejectBody":`, formatted, formatted},
+		{"unmarked", `{"handled":true,"reject":true,"reject_code":"auth_unavailable","reject_http_status":503,"reject_body":`, formatted, compact},
+		{"implicit status", `{"handled":true,"reject":true,"reject_code":"claude_router_hold","reject_body":`, formatted, compact},
+		{"not object", `{"handled":true,"reject":true,"reject_code":"claude_router_hold","reject_http_status":503,"reject_body":`, `[1, 2]`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp SchedulerPickResponse
+			if err := json.Unmarshal([]byte(tc.prefix+tc.body+"}"), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if string(resp.RejectBody) != tc.want {
+				t.Fatalf("body %q, want %q", resp.RejectBody, tc.want)
+			}
+		})
+	}
+}

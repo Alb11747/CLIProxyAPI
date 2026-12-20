@@ -14,6 +14,7 @@ import (
 	"github.com/MoeForge/moego/regexp"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 type requestScopedErrorConfigContextKey struct{}
@@ -201,7 +202,7 @@ func newSchedulerRejectionError(code, message string, httpStatus, retryAfterSeco
 	if retryAfterSeconds < 0 {
 		retryAfterSeconds = 0
 	}
-	body := normalizeSchedulerRejectionBody(rawBody)
+	body := normalizeSchedulerRejectionBody(rawBody, code == pluginapi.ClaudeRouterHoldCode && httpStatus == http.StatusServiceUnavailable)
 	explicitHTTPStatus := httpStatus > 0
 	if !explicitHTTPStatus && retryAfterSeconds == 0 && len(body) == 0 {
 		return &Error{
@@ -225,7 +226,7 @@ func newSchedulerRejectionError(code, message string, httpStatus, retryAfterSeco
 	}
 }
 
-func normalizeSchedulerRejectionBody(raw json.RawMessage) []byte {
+func normalizeSchedulerRejectionBody(raw json.RawMessage, preserve bool) []byte {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
 		return nil
@@ -233,6 +234,12 @@ func normalizeSchedulerRejectionBody(raw json.RawMessage) []byte {
 	parsed := ojson.ParseBytes(trimmed)
 	if !parsed.IsObject() {
 		return nil
+	}
+	if preserve {
+		if !ojson.ValidBytes(raw) {
+			return nil
+		}
+		return bytes.Clone(raw)
 	}
 	var compact bytes.Buffer
 	if errCompact := json.Compact(&compact, trimmed); errCompact == nil {
@@ -301,6 +308,17 @@ func (e *schedulerRejectionError) SafeResponseHeaders() http.Header {
 		return nil
 	}
 	return safeRetryAfterHeader(*retryAfter)
+}
+
+// ClaudeRouterHoldBody recognizes only the host's private rejection type.
+// A provider can copy an error code, body or headers, but cannot mint it.
+func ClaudeRouterHoldBody(err error) ([]byte, bool) {
+	var rejection *schedulerRejectionError
+	if !errors.As(err, &rejection) || rejection == nil || !rejection.explicitHTTPStatus ||
+		rejection.StatusCode() != http.StatusServiceUnavailable || rejection.ErrorCode() != pluginapi.ClaudeRouterHoldCode {
+		return nil, false
+	}
+	return rejection.ResponseBody(), true
 }
 
 func (e *schedulerRejectionError) IsExplicitSchedulerRejection() bool {

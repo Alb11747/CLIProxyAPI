@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -870,6 +871,10 @@ type CodexCreditReservation struct {
 	ExpiresAtUnix int64  `json:"expires_at_unix"`
 }
 
+// ClaudeRouterHoldCode marks an explicit 503 for a cold Claude request
+// parked by quota-router-observe. It is not a generic retry policy.
+const ClaudeRouterHoldCode = "claude_router_hold"
+
 // SchedulerPickResponse returns a scheduler plugin routing decision.
 type SchedulerPickResponse struct {
 	// CodexFunding is an independent verdict ("plan" or "credit").
@@ -979,10 +984,13 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	} else if raw.AltRejectRetryAfterSeconds != nil {
 		r.RejectRetryAfterSeconds = *raw.AltRejectRetryAfterSeconds
 	}
+	// Preserve a possible hold object while decoding. Only the host knows
+	// which scheduler supplied it and can authorize the reserved code.
+	preserve := r.Handled && r.Reject && r.RejectHTTPStatus == http.StatusServiceUnavailable && strings.TrimSpace(r.RejectCode) == ClaudeRouterHoldCode
 	if len(raw.RejectBody) > 0 {
-		r.RejectBody = normalizeRejectBodyJSON(raw.RejectBody)
+		r.RejectBody = normalizeRejectBodyJSON(raw.RejectBody, preserve)
 	} else if len(raw.AltRejectBody) > 0 {
-		r.RejectBody = normalizeRejectBodyJSON(raw.AltRejectBody)
+		r.RejectBody = normalizeRejectBodyJSON(raw.AltRejectBody, preserve)
 	}
 	if len(raw.ExcludeCandidates) > 0 {
 		excluded, errExclude := parseExcludeCandidatesJSON(raw.ExcludeCandidates)
@@ -1000,7 +1008,7 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func normalizeRejectBodyJSON(raw []byte) json.RawMessage {
+func normalizeRejectBodyJSON(raw []byte, preserve bool) json.RawMessage {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
 		return nil
@@ -1008,6 +1016,12 @@ func normalizeRejectBodyJSON(raw []byte) json.RawMessage {
 	parsed := ojson.ParseBytes(trimmed)
 	if !parsed.IsObject() {
 		return nil
+	}
+	if preserve {
+		if !ojson.ValidBytes(raw) {
+			return nil
+		}
+		return bytes.Clone(raw)
 	}
 	var compact bytes.Buffer
 	if errCompact := json.Compact(&compact, trimmed); errCompact == nil {

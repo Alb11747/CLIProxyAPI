@@ -663,6 +663,32 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		errCause = msg.Error
 	}
 	status, statusOverridden := h.ResolveCooldownStatusCode(rawStatus, errCause)
+	// Apply after passthrough copying, before the first write. A keepalive
+	// may already have committed HTTP 200; never change an in-band error.
+	applyHoldRetryPolicy := func(body []byte) []byte {
+		if c.Writer.Written() || status != http.StatusServiceUnavailable {
+			return body
+		}
+		headers := c.Writer.Header()
+		const key = "X-Should-Retry"
+		if original, ok := coreauth.ClaudeRouterHoldBody(errCause); rawStatus == http.StatusServiceUnavailable && ok {
+			headers.Set(key, "false")
+			// The generic Claude projection retains type and message but drops
+			// the durable hold generation and waits carried by the router.
+			if len(original) > 0 {
+				return original
+			}
+			return body
+		}
+		// An upstream header alone must never turn a retryable 503 into a hold.
+		for _, v := range headers.Values(key) {
+			if strings.EqualFold(strings.TrimSpace(v), "false") {
+				headers.Del(key)
+				break
+			}
+		}
+		return body
+	}
 	if msg != nil && msg.DirectResponse && !statusOverridden {
 		for key, values := range handlers.FilterUpstreamHeaders(msg.Headers) {
 			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
@@ -682,6 +708,7 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 				body = markedBody
 			}
 		}
+		body = applyHoldRetryPolicy(body)
 		appendClaudeAPIResponse(c, body)
 		if !c.Writer.Written() && c.Writer.Header().Get("Content-Type") == "" {
 			c.Writer.Header().Set("Content-Type", "application/json")
@@ -762,6 +789,7 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 	if err != nil {
 		body = []byte(`{"type":"error","error":{"type":"api_error","message":"Internal Server Error"}}`)
 	}
+	body = applyHoldRetryPolicy(body)
 	appendClaudeAPIResponse(c, body)
 	if !c.Writer.Written() {
 		c.Writer.Header().Set("Content-Type", "application/json")
