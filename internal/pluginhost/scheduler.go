@@ -282,7 +282,11 @@ func buildSchedulerSubRequest(record capabilityRecord, req pluginapi.SchedulerPi
 	if !schedulerWantsAcrossPriorities(record.plugin.Capabilities) {
 		offeredCandidates = highestPrioritySchedulerCandidates(remainingCandidates)
 	}
-	return cloneSchedulerPickRequest(req, offeredCandidates)
+	sub := cloneSchedulerPickRequest(req, offeredCandidates)
+	if record.id != codexfunding.RouterID {
+		delete(sub.Options.Metadata, pluginapi.CodexCooldownsKey)
+	}
+	return sub
 }
 
 func (h *Host) shouldRetrySchedulerAfterReload(ctx context.Context, record capabilityRecord, genBefore uint64, resp pluginapi.SchedulerPickResponse, called bool, errPick error, subReq pluginapi.SchedulerPickRequest) bool {

@@ -800,6 +800,11 @@ type SchedulerPickCancelRequest struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// CodexCooldownsKey is host-only scheduler metadata keyed by blocked auth ID.
+// Values contain the route model, reason host_cooldown and RFC3339Nano retry_at.
+// A deadline permits rechecking only. It never proves quota recovery.
+const CodexCooldownsKey = "codex_host_cooldowns_v1"
+
 // SchedulerPickRequest describes the routing context offered to a scheduler plugin.
 type SchedulerPickRequest struct {
 	// CodexSendID is a host-issued one-use challenge for a single HTTP send.
