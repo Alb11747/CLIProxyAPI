@@ -54,8 +54,11 @@ const (
 	maxResponseBytes     = 8 << 20
 	maxSessionsPerCaller = 8
 	sessionIdleTTL       = 30 * time.Minute
-	sessionHeader        = "Mcp-Session-Id"
-	protocolHeader       = "Mcp-Protocol-Version"
+	// upstreamTimeout bounds one upstream exchange, including reading an SSE
+	// body that never ends. Tool calls can be slow, so it is generous.
+	upstreamTimeout = 2 * time.Minute
+	sessionHeader   = "Mcp-Session-Id"
+	protocolHeader  = "Mcp-Protocol-Version"
 )
 
 // Upstream is the credential-injecting transport. Do must add the auth's
@@ -172,13 +175,17 @@ func findBinding(cfg config.CodexAppsMCPConfig, callerHash string) (config.Codex
 	matches := 0
 	for _, b := range cfg.Bindings {
 		hash := strings.ToLower(strings.TrimSpace(b.CallerSHA256))
-		if !isSHA256Hex(hash) || strings.TrimSpace(b.AuthID) == "" {
+		if !isSHA256Hex(hash) || hash != callerHash {
 			continue
 		}
-		if hash == callerHash {
-			found = b
-			matches++
-		}
+		// Count every entry for this caller, including malformed ones, so a
+		// broken duplicate denies access instead of being skipped.
+		found = b
+		matches++
+	}
+	if matches == 1 && strings.TrimSpace(found.AuthID) == "" {
+		log.Warn("codex apps mcp: binding without auth-id; denying")
+		return config.CodexAppsMCPBinding{}, false
 	}
 	if matches != 1 {
 		if matches > 1 {
@@ -278,7 +285,9 @@ func (h *Handler) handlePost(c *gin.Context, callerHash string, binding config.C
 	if sess != nil {
 		upstreamSessionID = sess.upstreamID
 	}
-	resp, err := h.send(c.Request.Context(), auth, http.MethodPost, forward, upstreamSessionID, c.GetHeader(protocolHeader))
+	ctx, cancel := context.WithTimeout(c.Request.Context(), upstreamTimeout)
+	defer cancel()
+	resp, err := h.send(ctx, auth, http.MethodPost, forward, upstreamSessionID, c.GetHeader(protocolHeader))
 	if err != nil {
 		log.WithField("auth_id", binding.AuthID).WithError(err).Warn("codex apps mcp: upstream request failed")
 		writeHTTPError(c, http.StatusBadGateway, "upstream request failed")
@@ -322,7 +331,7 @@ func (h *Handler) handlePost(c *gin.Context, callerHash string, binding config.C
 		var readOnly []string
 		out, readOnly, err = filterToolsList(raw, binding.AllowedTools)
 		if err == nil && ojson.ParseBytes(raw).Get("result").Exists() {
-			h.recordTools(sessionID, readOnly, msg.params.Get("cursor").Exists())
+			h.recordTools(sessionID, readOnly, msg.params.Get("cursor").String() != "")
 		}
 	default:
 		out, err = rebuildResponse(raw)
@@ -348,7 +357,9 @@ func (h *Handler) handleDelete(c *gin.Context, callerHash string, binding config
 	h.dropSession(sessionID)
 	if sess.upstreamID != "" {
 		if auth, ok := h.usableAuth(binding.AuthID); ok {
-			resp, err := h.send(c.Request.Context(), auth, http.MethodDelete, nil, sess.upstreamID, c.GetHeader(protocolHeader))
+			ctx, cancel := context.WithTimeout(c.Request.Context(), upstreamTimeout)
+			defer cancel()
+			resp, err := h.send(ctx, auth, http.MethodDelete, nil, sess.upstreamID, c.GetHeader(protocolHeader))
 			if err == nil {
 				_ = resp.Body.Close()
 			}

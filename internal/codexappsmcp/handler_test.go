@@ -513,3 +513,91 @@ func TestSessionExpiryCapAndDelete(t *testing.T) {
 		t.Fatalf("deleted session status = %d, want 404", w.Code)
 	}
 }
+
+// TestSSEStreamLeftOpenReturnsAfterMatch keeps the upstream stream open after
+// the matching response and checks that the gateway answers and closes it.
+func TestSSEStreamLeftOpenReturnsAfterMatch(t *testing.T) {
+	hs := newHarness(t)
+	sid := hs.initialize(keyA)
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
+	hs.up.reply = func(r recorded) *http.Response {
+		id := ojson.Get(r.body, "id").Raw
+		go func() {
+			_, _ = io.WriteString(pw, "data: {\"jsonrpc\":\"2.0\",\"id\":"+id+",\"result\":"+strings.ReplaceAll(toolsResult, "\n", "")+"}\n\n")
+			// The writer then idles without closing, like a live stream.
+		}()
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: pr}
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- hs.listTools(keyA, sid) }()
+	select {
+	case w := <-done:
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "gmail_search") {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("gateway waited for the open SSE stream to end")
+	}
+	// The gateway closed the body, so further upstream writes fail.
+	if _, err := io.WriteString(pw, "data: {}\n\n"); err == nil {
+		t.Fatal("upstream body still open after the matching response")
+	}
+}
+
+func TestSSEOversizedStreamFailsClosed(t *testing.T) {
+	hs := newHarness(t)
+	sid := hs.initialize(keyA)
+	hs.up.reply = func(r recorded) *http.Response {
+		noise := strings.Repeat("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n", maxResponseBytes/50+10)
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(noise))}
+	}
+	if w := hs.listTools(keyA, sid); w.Code != http.StatusBadGateway {
+		t.Fatalf("oversized SSE status = %d, want 502", w.Code)
+	}
+}
+
+func TestMalformedDuplicateBindingDenies(t *testing.T) {
+	hs := newHarness(t)
+	hs.cfg.Bindings = append(hs.cfg.Bindings, config.CodexAppsMCPBinding{CallerSHA256: CallerHash(keyA), AuthID: " "})
+	if w := hs.do(http.MethodPost, keyA, "", initBody); w.Code != http.StatusForbidden {
+		t.Fatalf("valid plus malformed duplicate status = %d, want 403", w.Code)
+	}
+	if len(hs.up.requests) != 0 {
+		t.Fatalf("upstream requests = %d, want 0", len(hs.up.requests))
+	}
+}
+
+func TestEmptyCursorReplacesAndListErrorKeepsTools(t *testing.T) {
+	hs := newHarness(t)
+	hs.cfg.Bindings[0].AllowedTools = []string{"gmail_search", "drive_read"}
+	sid := hs.initialize(keyA)
+	hs.listTools(keyA, sid) // verifies gmail_search and drive_read
+
+	// An upstream error must not clear the verified set.
+	hs.up.reply = func(r recorded) *http.Response {
+		if ojson.Get(r.body, "method").String() == "tools/list" {
+			return jsonResponse(200, `{"jsonrpc":"2.0","id":`+ojson.Get(r.body, "id").Raw+`,"error":{"code":-32000,"message":"busy"}}`)
+		}
+		return defaultReply(r)
+	}
+	hs.listTools(keyA, sid)
+	if w := hs.do(http.MethodPost, keyA, sid, call("drive_read")); ojson.Get(w.Body.String(), "error").Exists() {
+		t.Fatalf("tool lost after tools/list error: %s", w.Body.String())
+	}
+
+	// A first page sent with cursor "" replaces the set; drive_read lost readOnlyHint.
+	hs.up.reply = func(r recorded) *http.Response {
+		if ojson.Get(r.body, "method").String() == "tools/list" {
+			if ojson.Get(r.body, "params.cursor").Exists() {
+				t.Errorf("empty cursor forwarded: %s", r.body)
+			}
+			return jsonResponse(200, `{"jsonrpc":"2.0","id":`+ojson.Get(r.body, "id").Raw+`,"result":{"tools":[{"name":"gmail_search","annotations":{"readOnlyHint":true}},{"name":"drive_read"}]}}`)
+		}
+		return defaultReply(r)
+	}
+	hs.do(http.MethodPost, keyA, sid, `{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{"cursor":""}}`)
+	if w := hs.do(http.MethodPost, keyA, sid, call("drive_read")); rpcErrorCode(w.Body.String()) != -32602 {
+		t.Fatalf("stale tool survived first-page replace: %s", w.Body.String())
+	}
+}

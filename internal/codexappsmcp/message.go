@@ -184,8 +184,10 @@ func (m clientMessage) reencode() ([]byte, error) {
 			doc.SetRaw("params.clientInfo", gatewayClientInfo),
 		)
 	case "tools/list":
-		if cursor := p.Get("cursor"); cursor.Exists() {
-			err = doc.Set("params.cursor", cursor.String())
+		// An empty cursor means the first page, so it is dropped and the
+		// response replaces the session's tool set.
+		if cursor := p.Get("cursor").String(); cursor != "" {
+			err = doc.Set("params.cursor", cursor)
 		}
 	case "tools/call":
 		arguments := "{}"
@@ -224,46 +226,57 @@ func firstErr(errs ...error) error {
 }
 
 // readResponseMessage returns the JSON-RPC response for id from a JSON or SSE
-// body. Server requests and notifications in an SSE body are dropped.
+// body. Server requests and notifications in an SSE body are dropped. An SSE
+// body is read incrementally and abandoned as soon as the matching response
+// arrives, because the server may keep the stream open afterwards. Reads stop
+// at maxResponseBytes in total; the caller's context deadline bounds time.
 func readResponseMessage(resp *http.Response, id string) ([]byte, error) {
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil {
 		return nil, errors.New("missing or invalid content type")
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(body) > maxResponseBytes {
-		return nil, errors.New("response too large")
-	}
+	limited := &io.LimitedReader{R: resp.Body, N: maxResponseBytes + 1}
 	switch mediaType {
 	case "application/json":
+		body, errRead := io.ReadAll(limited)
+		if errRead != nil {
+			return nil, errRead
+		}
+		if len(body) > maxResponseBytes {
+			return nil, errors.New("response too large")
+		}
 		if isResponseFor(body, id) {
 			return body, nil
 		}
 		return nil, errors.New("no JSON-RPC response for the request")
 	case "text/event-stream":
 		var found []byte
-		forEachSSEData(body, func(data []byte) bool {
+		errScan := forEachSSEData(limited, func(data []byte) bool {
 			if isResponseFor(data, id) {
 				found = data
 				return false
 			}
 			return true
 		})
-		if found == nil {
-			return nil, errors.New("no JSON-RPC response for the request")
+		if found != nil {
+			return found, nil
 		}
-		return found, nil
+		if limited.N <= 0 {
+			return nil, errors.New("response too large")
+		}
+		if errScan != nil {
+			return nil, errScan
+		}
+		return nil, errors.New("no JSON-RPC response for the request")
 	default:
 		return nil, fmt.Errorf("unsupported content type %q", mediaType)
 	}
 }
 
-// forEachSSEData yields the joined data lines of each SSE event.
-func forEachSSEData(body []byte, fn func(data []byte) bool) {
-	scanner := bufio.NewScanner(bytes.NewReader(body))
+// forEachSSEData yields the joined data lines of each SSE event as soon as the
+// event's terminating blank line is read. It stops when fn returns false.
+func forEachSSEData(r io.Reader, fn func(data []byte) bool) error {
+	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64<<10), maxResponseBytes)
 	var data [][]byte
 	flush := func() bool {
@@ -278,7 +291,7 @@ func forEachSSEData(body []byte, fn func(data []byte) bool) {
 		line := bytes.TrimRight(scanner.Bytes(), "\r")
 		if len(line) == 0 {
 			if !flush() {
-				return
+				return nil
 			}
 			continue
 		}
@@ -287,7 +300,11 @@ func forEachSSEData(body []byte, fn func(data []byte) bool) {
 			data = append(data, append([]byte(nil), value...))
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
 	flush()
+	return nil
 }
 
 // isResponseFor reports whether raw is a single JSON-RPC response object for
