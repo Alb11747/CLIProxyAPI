@@ -35,6 +35,12 @@ func TestFilesAreNotCapturedForRequestLogs(t *testing.T) {
 	}
 }
 
+func TestCodexAppsMCPIsNotCapturedForRequestLogs(t *testing.T) {
+	if shouldLogRequest("/backend-api/codex/apps/mcp") || !shouldLogRequest("/backend-api/codex/responses") {
+		t.Fatal("exclude Codex Apps MCP bodies, not Codex responses")
+	}
+}
+
 func TestShouldSkipMethodForRequestLogging(t *testing.T) {
 	tests := []struct {
 		name string

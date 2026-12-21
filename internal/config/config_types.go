@@ -486,6 +486,28 @@ type CodexConfig struct {
 	// for Codex Sign in with ChatGPT (SIWC) OAuth authorization and API requests.
 	// Defaults to "CLIProxyAPI".
 	SignInWithChatGPTIdentifier string `yaml:"signin-with-chatgpt-identifier,omitempty" json:"signin-with-chatgpt-identifier,omitempty"`
+	// AppsMCP exposes the ChatGPT-hosted Codex Apps MCP server to bound clients.
+	AppsMCP CodexAppsMCPConfig `yaml:"apps-mcp,omitempty" json:"apps-mcp,omitempty"`
+}
+
+// CodexAppsMCPConfig configures POST/DELETE /backend-api/codex/apps/mcp.
+// The route is off unless Enabled is true, and it serves only callers that
+// have an explicit binding. It never selects an account through routing.
+type CodexAppsMCPConfig struct {
+	Enabled  bool                  `yaml:"enabled" json:"enabled"`
+	Bindings []CodexAppsMCPBinding `yaml:"bindings,omitempty" json:"bindings,omitempty"`
+}
+
+// CodexAppsMCPBinding binds one client API key to exactly one Codex OAuth
+// auth and a positive list of read-only tools that caller may use.
+type CodexAppsMCPBinding struct {
+	// CallerSHA256 is the lowercase hex SHA-256 of the client API key, so
+	// the key itself is not duplicated in config. Malformed values never match.
+	CallerSHA256 string `yaml:"caller-sha256" json:"caller-sha256"`
+	// AuthID is the auth ID (file name) of the Codex OAuth credential.
+	AuthID string `yaml:"auth-id" json:"auth-id"`
+	// AllowedTools lists exact upstream tool names. Empty allows no tools.
+	AllowedTools []string `yaml:"allowed-tools,omitempty" json:"allowed-tools,omitempty"`
 }
 
 // WebsocketCompressionEnabled reports whether WebSocket compression is enabled.

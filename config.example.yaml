@@ -1407,6 +1407,16 @@ oauth:
       # Identifier (agent_name_hint and User-Agent prefix) for Sign in with ChatGPT (SIWC) OAuth and API requests.
       signin-with-chatgpt-identifier: "CLIProxyAPI"
 
+      # Codex Apps MCP gateway (docs/codex-apps-mcp.md). Off by default. Each client
+      # API key needs an explicit binding to exactly one Codex OAuth auth and a list
+      # of read-only tools it may use; unbound callers get 403.
+      # apps-mcp:
+      #   enabled: false
+      #   bindings:
+      #     - caller-sha256: "<lowercase hex sha256 of the client API key>"
+      #       auth-id: "codex-user@example.com.json"
+      #       allowed-tools: ["<exact upstream tool name>"]
+
       # Default headers for Codex OAuth model requests.
       # These are used only for file-backed/OAuth Codex requests and do not apply to
       # api-keys.codex entries. `user-agent` applies to HTTP/SSE and websocket requests;

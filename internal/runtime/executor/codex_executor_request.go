@@ -116,6 +116,10 @@ func normalizeCodexOutputBudgetDoc(doc *ojson.Doc) {
 	_ = doc.Set("max_output_tokens", codexMinOutputTokens)
 }
 
+// codexAppsMCPUpstreamPath is the ChatGPT-hosted Codex Apps MCP endpoint
+// (codex-rs/codex-mcp/src/mcp/mod.rs codex_apps_mcp_url_for_base_url).
+const codexAppsMCPUpstreamPath = "/backend-api/ps/mcp"
+
 // PrepareRequest injects Codex credentials into the outgoing HTTP request.
 func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth) error {
 	if req == nil {
@@ -128,8 +132,9 @@ func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Aut
 	reqCtx := e.withCodexExtraUserAgents(req.Context())
 	apiKey, _ := codexCredsForRequest(reqCtx, auth, req.Header)
 	if codexUseSIWCForRequest(reqCtx, auth, req.Header) && req.URL != nil && req.URL.Scheme == "https" &&
-		req.URL.Host == "chatgpt.com" && req.URL.Path == "/backend-api/codex/alpha/search" {
-		// ChatGPT Alpha Search requires the original OAuth partition, not SIWC.
+		req.URL.Host == "chatgpt.com" && (req.URL.Path == "/backend-api/codex/alpha/search" || req.URL.Path == codexAppsMCPUpstreamPath) {
+		// ChatGPT Alpha Search and the Codex Apps MCP server require the
+		// original OAuth partition, not SIWC.
 		apiKey, _ = auth.Metadata["access_token"].(string)
 		if strings.TrimSpace(apiKey) == "" {
 			return statusErr{code: http.StatusUnauthorized, msg: "codex executor: original OAuth access_token is required for ChatGPT Alpha Search"}
@@ -171,6 +176,13 @@ func (e *CodexExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth
 		return nil, err
 	}
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
+	if cliproxyexecutor.RedirectsDisabled(ctx) && httpClient != nil {
+		// Copy the client so the shared transport is kept but its redirect
+		// policy is not changed for other requests.
+		noRedirect := *httpClient
+		noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		httpClient = &noRedirect
+	}
 	return httpClient.Do(httpReq)
 }
 
