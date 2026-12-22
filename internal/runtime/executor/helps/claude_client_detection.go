@@ -189,7 +189,7 @@ func DetectClaudeCodeRequest(headers http.Header, payload []byte, countTokens bo
 	detection.MetadataUserID = metadataUserID.Exists() && metadataUserID.Type == ojson.String && isValidUserID(metadataUserID.String())
 	detection.NativeClient = isNativeClaudeEntrypoint(entrypoint, cfg)
 	standardSignals := detection.XAppCLI && detection.UserAgent && detection.BetasPresent && (countTokens || detection.MetadataUserID)
-	// T3 has separately captured title/compaction profiles; other helpers stay restricted.
+	// T3 has separately captured title, compaction and WebFetch profiles; other helpers stay restricted.
 	measuredHelperEntrypoint := entrypoint != "t3-code"
 	detection.HelperProfile = detection.NativeClient && matchesMeasuredClaudeCodeHelperProfile(headers, payload, countTokens, detection, cfg)
 	detection.StrongSignals = standardSignals || detection.HelperProfile
@@ -211,6 +211,9 @@ func matchesMeasuredClaudeCodeT3Helper317(headers http.Header, payload []byte, c
 		return false
 	}
 	beta := normalizedClaudeBetaHeader(headers)
+	if measuredClaudeCodeT3WebFetch353(payload, beta) {
+		return true
+	}
 	if ojson.GetBytes(payload, "thinking").Exists() {
 		switch beta {
 		case "interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24":
@@ -281,6 +284,28 @@ func matchesMeasuredClaudeCodeT3Helper317(headers http.Header, payload []byte, c
 		return false
 	}
 	return claudeJSONObjectHasKeys(payload, keys)
+}
+
+// measuredClaudeCodeT3WebFetch353 recognizes the request in which WebFetch has
+// Haiku 5.5 answer from a fetched page, captured from Claude Code 2.1.353 on
+// 2026-12-22. The client repeats a refused request with fewer betas, so all four
+// beta sequences are native. The body must equal the captured one except for the
+// page text, and for the metadata and system texts, which the caller checks.
+func measuredClaudeCodeT3WebFetch353(payload []byte, beta string) bool {
+	switch beta {
+	case "interleaved-thinking-2025-05-14,effort-2025-11-24",
+		"interleaved-thinking-2025-05-14,per-turn-control-2026-07-01,effort-2025-11-24",
+		"interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,effort-2025-11-24",
+		"interleaved-thinking-2025-05-14,per-turn-control-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24":
+	default:
+		return false
+	}
+	raw := func(path string) string { return ojson.GetBytes(payload, path).Raw }
+	page, ok := strings.CutPrefix(ojson.GetBytes(payload, "messages.0.content.0.text").String(), "\nWeb page content:\n---\n")
+	return ok && strings.Contains(page, "\n---\n\n") && json.Valid(payload) &&
+		string(payload) == `{"model":"claude-haiku-5-5","messages":[{"role":"user","content":[{"type":"text","text":`+raw("messages.0.content.0.text")+
+			`}]}],"system":[{"type":"text","text":`+raw("system.0.text")+`},{"type":"text","text":`+raw("system.1.text")+
+			`}],"tools":[],"metadata":`+raw("metadata")+`,"max_tokens":128000,"output_config":{"effort":"medium"},"stream":true}`
 }
 
 func measuredClaudeCodeT3CompactionBody317(payload []byte, withContextManagement bool) bool {

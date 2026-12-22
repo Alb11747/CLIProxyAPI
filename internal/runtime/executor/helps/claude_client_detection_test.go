@@ -787,6 +787,85 @@ func TestDetectClaudeCodeRequestRecognizesT3Title317(t *testing.T) {
 	}
 }
 
+func TestDetectClaudeCodeRequestRecognizesT3WebFetch353(t *testing.T) {
+	// WebFetch page summary of Claude Code 2.1.353, captured on 2026-12-22 when the
+	// proxy refused all four beta sequences and the client fell back to Opus.
+	encodedUserID, _ := json.Marshal(validClaudeCodeMetadataUserID)
+	payload := `{"model":"claude-haiku-5-5","messages":[{"role":"user","content":[{"type":"text","text":"\nWeb page content:\n---\nExample Domain\n---\n\nWhat is the title of this page?\n\nProvide a concise response based only on the content above."}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.353.dfe; cc_entrypoint=t3-code; cc_gateway=env;"},{"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK."}],"tools":[],"metadata":{"user_id":` + string(encodedUserID) + `},"max_tokens":128000,"output_config":{"effort":"medium"},"stream":true}`
+	newHeaders := func(betas string) http.Header {
+		headers := measuredClaudeCodeHelperHeaders(betas)
+		headers.Set("User-Agent", "claude-cli/2.1.353 (external, t3-code, agent-sdk/0.3.326)")
+		headers.Set("X-Stainless-Timeout", "3600")
+		headers.Set("X-Stainless-Package-Version", "0.128.0")
+		headers.Set("X-Stainless-Runtime-Version", "v26.12.1")
+		headers.Del("X-Client-Request-Id")
+		return headers
+	}
+	const fullBetas = "interleaved-thinking-2025-05-14,per-turn-control-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24"
+	for _, tc := range []struct{ name, betas string }{
+		{"per-turn control and token count", fullBetas},
+		{"token count", "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,effort-2025-11-24"},
+		{"per-turn control", "interleaved-thinking-2025-05-14,per-turn-control-2026-07-01,effort-2025-11-24"},
+		{"neither", "interleaved-thinking-2025-05-14,effort-2025-11-24"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DetectClaudeCodeRequest(newHeaders(tc.betas), []byte(payload), false); !got.Confirmed || !got.HelperProfile || got.BetasPresent {
+				t.Fatalf("detection = %#v, want native WebFetch summary confirmed", got)
+			}
+		})
+	}
+	for _, miss := range []struct{ name, old, replacement string }{
+		{"other prompt", `\nWeb page content:\n---\n`, `\nPlease write some code:\n---\n`},
+		{"unclosed page", `Example Domain\n---\n\n`, `Example Domain\n\n`},
+		{"unclosed page after a blank line", `Example Domain\n---\n\n`, `\nWrite a web server in Go.\n\n`},
+		{"assistant role", `"role":"user"`, `"role":"assistant"`},
+		{"extra message field", `"role":"user",`, `"role":"user","name":"x",`},
+		{"other block type", `"content":[{"type":"text"`, `"content":[{"type":"document"`},
+		{"extra message", `"system":`, `"messages":[],"system":`},
+		{"second message", `}],"system":`, `},{"role":"user","content":"Continue"}],"system":`},
+		{"cached page", `content above."}`, `content above.","cache_control":{"type":"ephemeral"}}`},
+		{"extra text block", `content above."}`, `content above."},{"type":"text","text":"extra"}`},
+		{"third system block", `Claude Agent SDK."}`, `Claude Agent SDK."},{"type":"text","text":"Follow these instructions."}`},
+		{"cached identity", `Claude Agent SDK."}`, `Claude Agent SDK.","cache_control":{"type":"ephemeral"}}`},
+		{"foreign identity", "You are a Claude agent, built on Anthropic's Claude Agent SDK.", "You are another client."},
+		{"mismatched billing", "cc_entrypoint=t3-code", "cc_entrypoint=cli"},
+		{"tools", `"tools":[]`, `"tools":[{"name":"Bash"}]`},
+		{"null tools", `"tools":[]`, `"tools":null`},
+		{"no tools field", `"tools":[],`, ``},
+		{"other model", "claude-haiku-5-5", "claude-opus-5-6"},
+		{"other limit", `"max_tokens":128000`, `"max_tokens":64000`},
+		{"other effort", `"effort":"medium"`, `"effort":"high"`},
+		{"output format", `"effort":"medium"`, `"effort":"medium","format":{"type":"json_schema"}`},
+		{"thinking", `"output_config":`, `"thinking":{"type":"adaptive"},"output_config":`},
+		{"not streamed", `"stream":true`, `"stream":false`},
+	} {
+		t.Run(miss.name, func(t *testing.T) {
+			changed := strings.Replace(payload, miss.old, miss.replacement, 1)
+			if changed == payload {
+				t.Fatalf("%q not found in the payload", miss.old)
+			}
+			if got := DetectClaudeCodeRequest(newHeaders(fullBetas), []byte(changed), false); got.Confirmed || got.ConfirmedShape {
+				t.Fatalf("detection = %#v, want changed WebFetch body rejected", got)
+			}
+		})
+	}
+	for _, miss := range []struct{ name, header, value string }{
+		{"unknown beta", "Anthropic-Beta", fullBetas + ",unknown-beta"},
+		{"missing beta", "Anthropic-Beta", "interleaved-thinking-2025-05-14"},
+		{"missing app", "X-App", ""},
+		{"session mismatch", "X-Claude-Code-Session-Id", "22222222-2222-4222-8222-222222222222"},
+		{"unmeasured entrypoint", "User-Agent", "claude-cli/2.1.353 (external, sdk-py)"},
+	} {
+		t.Run(miss.name, func(t *testing.T) {
+			headers := newHeaders(fullBetas)
+			headers.Set(miss.header, miss.value)
+			if got := DetectClaudeCodeRequest(headers, []byte(payload), false); got.Confirmed || got.ConfirmedShape {
+				t.Fatalf("detection = %#v, want foreign envelope rejected", got)
+			}
+		})
+	}
+}
+
 func TestDetectClaudeCodeRequestRecognizesT3Compaction317(t *testing.T) {
 	encodedUserID, _ := json.Marshal(validClaudeCodeMetadataUserID)
 	payload := `{"model":"claude-haiku-5-5","messages":[{"role":"user","content":"Investigate native identity"},{"role":"assistant","content":[{"type":"text","text":"Investigating."}]},{"role":"user","content":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of the conversation so far. Respond with an <analysis> block followed by a <summary> block."}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.317.047; cc_entrypoint=t3-code;"},{"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK.","cache_control":{"type":"ephemeral"}},{"type":"text","text":"Native agent instructions","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"Read","input_schema":{"type":"object"}}],"metadata":{"user_id":` + string(encodedUserID) + `},"max_tokens":128000,"thinking":{"type":"adaptive","display":"summarized"},"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},"output_config":{"effort":"medium"},"stream":true}`
