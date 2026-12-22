@@ -216,7 +216,9 @@ func matchesMeasuredClaudeCodeT3Helper317(headers http.Header, payload []byte, c
 		case "interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24":
 			return measuredClaudeCodeT3CompactionBody317(payload, true)
 		case "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,effort-2025-11-24",
-			"interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,tool-search-tool-2025-10-19,effort-2025-11-24":
+			"interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,tool-search-tool-2025-10-19,effort-2025-11-24",
+			"interleaved-thinking-2025-05-14,per-turn-control-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24",
+			"interleaved-thinking-2025-05-14,per-turn-control-2026-07-01,thinking-token-count-2026-05-13,tool-search-tool-2025-10-19,effort-2025-11-24":
 			return measuredClaudeCodeT3CompactionBody317(payload, false)
 		default:
 			return false
@@ -229,6 +231,7 @@ func matchesMeasuredClaudeCodeT3Helper317(headers http.Header, payload []byte, c
 		}
 	case "interleaved-thinking-2025-05-14,effort-2025-11-24",
 		"interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,effort-2025-11-24",
+		"interleaved-thinking-2025-05-14,per-turn-control-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24",
 		"interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,effort-2025-11-24,structured-outputs-2025-12-15",
 		"interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,structured-outputs-2025-12-15":
 	default:
@@ -302,22 +305,37 @@ func measuredClaudeCodeT3CompactionBody317(payload []byte, withContextManagement
 	output := ojson.GetBytes(payload, "output_config")
 	if !claudeJSONObjectHasKeys([]byte(thinking.Raw), []string{"type", "display"}) || thinking.Get("type").String() != "adaptive" ||
 		(display != "summarized" && display != "omitted") ||
-		!claudeJSONObjectHasKeys([]byte(output.Raw), []string{"effort"}) || output.Get("effort").String() != "medium" {
+		!claudeJSONObjectHasKeys([]byte(output.Raw), []string{"effort"}) {
 		return false
 	}
-	messages := ojson.GetBytes(payload, "messages")
-	if !messages.IsArray() || len(messages.Array()) < 3 {
+	switch output.Get("effort").String() { // the thread's own effort
+	case "low", "medium", "high", "xhigh", "max":
+	default:
 		return false
 	}
-	last := messages.Array()[len(messages.Array())-1]
+	messages := ojson.GetBytes(payload, "messages").Array()
+	// 2.1.353 can add a system message after the prompt, such as the token budget or a changed effort.
+	if n := len(messages); n > 0 && messages[n-1].Get("role").String() == "system" {
+		messages = messages[:n-1]
+	}
+	if len(messages) < 3 {
+		return false
+	}
+	last := messages[len(messages)-1]
 	content := last.Get("content")
 	if content.IsArray() {
-		block := content.Get("0")
+		// Claude Code merges the prompt, as the last block, into a user message without an answer:
+		// tool results, or a turn that failed or was interrupted.
+		blocks := content.Array()
+		if len(blocks) == 0 {
+			return false
+		}
+		block := blocks[len(blocks)-1]
 		blockKeys := []string{"type", "text"}
 		if block.Get("cache_control").Exists() {
 			blockKeys = append(blockKeys, "cache_control")
 		}
-		if len(content.Array()) != 1 || block.Get("type").String() != "text" ||
+		if block.Get("type").String() != "text" ||
 			!claudeJSONObjectHasKeys([]byte(block.Raw), blockKeys) {
 			return false
 		}
@@ -326,7 +344,8 @@ func measuredClaudeCodeT3CompactionBody317(payload []byte, withContextManagement
 	return last.Get("role").String() == "user" && content.Type == ojson.String &&
 		strings.HasPrefix(content.String(), "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n") &&
 		strings.Contains(content.String(), "Your task is to create a detailed summary") &&
-		strings.Contains(content.String(), "<analysis> block followed by a <summary> block.")
+		(strings.Contains(content.String(), "<analysis> block followed by a <summary> block.") ||
+			strings.Contains(content.String(), "Your entire response must be plain text: a <summary> block.")) // 2.1.353 wording
 }
 func isNativeClaudeXApp(value string) bool {
 	switch value {

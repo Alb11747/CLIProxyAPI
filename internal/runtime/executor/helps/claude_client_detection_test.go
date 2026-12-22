@@ -741,6 +741,7 @@ func TestDetectClaudeCodeRequestRecognizesT3Title317(t *testing.T) {
 		{"initial without token count", "interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,effort-2025-11-24,structured-outputs-2025-12-15", structured},
 		{"fallback without token count", "interleaved-thinking-2025-05-14,effort-2025-11-24", base},
 		{"fallback with token count", "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,effort-2025-11-24", base},
+		{"initial 2.1.353", "interleaved-thinking-2025-05-14,per-turn-control-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24", base},
 		{"Haiku 4.5 fallback", "interleaved-thinking-2025-05-14,effort-2025-11-24", haiku45},
 		{"Haiku 4.5 gateway", "", haiku45},
 	} {
@@ -839,6 +840,51 @@ func TestDetectClaudeCodeRequestRecognizesT3Compaction317(t *testing.T) {
 		t.Run(miss.name, func(t *testing.T) {
 			if got := DetectClaudeCodeRequest(headers, []byte(strings.Replace(payload, miss.old, miss.replacement, 1)), false); got.Confirmed || got.ConfirmedShape {
 				t.Fatalf("detection = %#v, want foreign compaction rejected", got)
+			}
+		})
+	}
+}
+
+// The shapes of Haiku compactions captured from Claude Code 2.1.353 and 2.1.356 on December 22, 2026.
+func TestDetectClaudeCodeRequestRecognizesT3Compaction353(t *testing.T) {
+	const (
+		betas       = "interleaved-thinking-2025-05-14,per-turn-control-2026-07-01,thinking-token-count-2026-05-13,tool-search-tool-2025-10-19,effort-2025-11-24"
+		instruction = `"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Your entire response must be plain text: a <summary> block.\n\nYour task is to create a detailed summary of the conversation so far."`
+		plain       = `{"role":"user","content":` + instruction + `}`
+		toolTurn    = `{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"hi","is_error":false},{"type":"text","text":` + instruction + `}]}`
+		budget      = `,{"role":"system","content":"<total_tokens>15000000 tokens left</total_tokens>"}`
+		mark        = `,{"role":"system","content":"","output_config":{"effort":"low"}}`
+	)
+	encodedUserID, _ := json.Marshal(validClaudeCodeMetadataUserID)
+	body := func(effort, tail string) string {
+		return `{"model":"claude-haiku-5-5","messages":[{"role":"user","content":"one"},{"role":"system","content":"# Environment","output_config":{"effort":"high"}},{"role":"assistant","content":[{"type":"text","text":"ok","cache_control":{"type":"ephemeral"}}]},` + tail + `],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.353.05d; cc_entrypoint=t3-code; cc_gateway=env;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."}],"tools":[{"name":"Bash"}],"metadata":{"user_id":` + string(encodedUserID) + `},"max_tokens":128000,"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"` + effort + `"},"stream":true}`
+	}
+	for _, tc := range []struct {
+		name, betas, payload string
+		want                 bool
+	}{
+		{"after a text answer", betas, body("high", plain), true},
+		{"after a tool call", betas, body("high", toolTurn+budget), true},
+		{"after an effort change", betas, body("low", plain+mark), true},
+		{"after a failed turn", betas, body("high", `{"role":"user","content":[{"type":"text","text":"two\n"},{"type":"text","text":`+instruction+`}]}`+budget), true},
+		{"without tool search", strings.Replace(betas, "tool-search-tool-2025-10-19,", "", 1), body("max", plain), true},
+		{"unknown effort", betas, body("other", plain), false},
+		{"unknown beta", betas + ",unknown-beta", body("high", plain), false},
+		{"tool result only", betas, body("high", `{"role":"user","content":[{"type":"tool_result","content":`+instruction+`}]}`), false},
+		{"empty content", betas, body("high", `{"role":"user","content":[]}`), false},
+		{"two system messages", betas, body("high", plain+budget+budget), false},
+		{"answer after the prompt", betas, body("high", plain+`,{"role":"assistant","content":"ok"}`), false},
+		{"ordinary turn", betas, body("high", `{"role":"user","content":"Please write some code."}`+budget), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := measuredClaudeCodeHelperHeaders(tc.betas)
+			headers.Set("User-Agent", "claude-cli/2.1.353 (external, t3-code, agent-sdk/0.3.326)")
+			headers.Set("X-Stainless-Timeout", "3600")
+			headers.Set("X-Stainless-Package-Version", "0.128.0")
+			headers.Set("X-Stainless-Runtime-Version", "v26.12.1")
+			got := DetectClaudeCodeRequest(headers, []byte(tc.payload), false)
+			if got.Confirmed != tc.want || got.HelperProfile != tc.want || got.BetasPresent {
+				t.Fatalf("detection = %#v, want confirmed=%t", got, tc.want)
 			}
 		})
 	}
