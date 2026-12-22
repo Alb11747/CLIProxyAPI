@@ -286,14 +286,6 @@ func (h *Handler) PutWebsocketAuth(c *gin.Context) {
 	h.updateBoolField(c, func(v bool) { h.cfg.WebsocketAuth = v })
 }
 
-// Claude per-turn effort directives (upstream.claude.per-turn-effort)
-func (h *Handler) GetClaudePerTurnEffort(c *gin.Context) {
-	c.JSON(200, gin.H{"claude-per-turn-effort": h.cfg.Claude.PerTurnEffort})
-}
-func (h *Handler) PutClaudePerTurnEffort(c *gin.Context) {
-	h.updateBoolField(c, func(v bool) { h.cfg.Claude.PerTurnEffort = v })
-}
-
 // Request retry
 func (h *Handler) GetRequestRetry(c *gin.Context) {
 	c.JSON(200, gin.H{"request-retry": h.cfg.RequestRetry})

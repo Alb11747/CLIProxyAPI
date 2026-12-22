@@ -114,9 +114,6 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.GET("/ws-auth", s.mgmt.GetWebsocketAuth)
 		mgmt.PUT("/ws-auth", s.mgmt.PutWebsocketAuth)
 		mgmt.PATCH("/ws-auth", s.mgmt.PutWebsocketAuth)
-		mgmt.GET("/claude-per-turn-effort", s.mgmt.GetClaudePerTurnEffort)
-		mgmt.PUT("/claude-per-turn-effort", s.mgmt.PutClaudePerTurnEffort)
-		mgmt.PATCH("/claude-per-turn-effort", s.mgmt.PutClaudePerTurnEffort)
 
 		mgmt.GET("/request-retry", s.mgmt.GetRequestRetry)
 		mgmt.PUT("/request-retry", s.mgmt.PutRequestRetry)

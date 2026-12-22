@@ -1011,34 +1011,6 @@ func withClaudeBetaAppended(betas, beta string) string {
 	return betas + "," + beta
 }
 
-// withClaudePerTurnControlBeta adds per-turn-control-2026-07-01 in its native
-// slot, right after mid-conversation-system (or before mid-conversation-tool-changes
-// when that is absent), and otherwise at the end.
-func withClaudePerTurnControlBeta(betas string) string {
-	parts := make([]string, 0, 8)
-	for _, beta := range strings.Split(betas, ",") {
-		if beta = strings.TrimSpace(beta); beta != "" {
-			if beta == claudePerTurnControlBeta {
-				return betas
-			}
-			parts = append(parts, beta)
-		}
-	}
-	insertAt := len(parts)
-	for i, beta := range parts {
-		if beta == claudeMidConvSystemBeta {
-			insertAt = i + 1
-			break
-		}
-		if beta == claudeMidConvToolChangesBeta {
-			insertAt = i
-			break
-		}
-	}
-	parts = append(parts[:insertAt], append([]string{claudePerTurnControlBeta}, parts[insertAt:]...)...)
-	return strings.Join(parts, ",")
-}
-
 func withClaudeExtendedCacheTTLBeta(betas string) string {
 	parts := make([]string, 0, 16)
 	seen := make(map[string]bool)
@@ -1828,12 +1800,6 @@ func applyClaudeHeadersWithDeviceProfile(
 		// mode (cloaked, caller-owned, and confirmed passthrough alike).
 		if ojson.GetBytesNoCopy(body, "thinking.block_binding").Exists() {
 			baseBetas = withClaudeBetaAppended(baseBetas, claudeThinkingBindingBeta)
-		}
-		// upstream.claude.per-turn-effort directives need per-turn-control on
-		// every path, including confirmed passthrough. Gated on the setting so
-		// that, when off, caller betas stay exactly as before.
-		if cfg != nil && cfg.Claude.PerTurnEffort && isAnthropicBase && claudeBodyHasPerMessageEffort(body) {
-			baseBetas = withClaudePerTurnControlBeta(baseBetas)
 		}
 		// Operator overrides get the last word over the derived and caller betas:
 		// strip filters without re-sorting, append adds missing names at the end.
