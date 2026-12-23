@@ -2521,6 +2521,8 @@ func rejectsAccessToken(result Result) bool {
 // A local default timer is not evidence that a Codex credential is unusable.
 // Publishing it here removes even the sole bound account from every session's
 // scheduler input. Keep explicit policy, provider hints and hard failures.
+// An overloaded model keeps its timer too: it is what stops the capacity wait
+// from sending the same request again and again.
 func codexLocalTransient(auth *Auth, result Result, policy CredentialResultPolicy, rejectsToken bool) bool {
 	e := result.Error
 	return e != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") && policy.TransientErrorCooldownSeconds == 0 &&
@@ -2528,7 +2530,8 @@ func codexLocalTransient(auth *Auth, result Result, policy CredentialResultPolic
 		(result.RetryAfter == nil || *result.RetryAfter <= 0) && !isForceCooldownError(e) &&
 		!isModelSupportResultError(e) && !isCloudflareChallengeResultError(e) &&
 		!isInvalidGrantResultError(e) && !isCreditBalanceTooLowResultError(e) &&
-		!isTOSViolationResultError(e) && !isTransientRateLimitResultError(e)
+		!isTOSViolationResultError(e) && !isTransientRateLimitResultError(e) &&
+		!isCodexCapacityFailure(e)
 }
 
 func applyCredentialResult(ctx context.Context, auth *Auth, result Result, modelKey string, now time.Time, responseHeaders http.Header, policy CredentialResultPolicy, rejectsToken, scheduledTransient bool, currentSeq func() uint64) credentialResultEffect {

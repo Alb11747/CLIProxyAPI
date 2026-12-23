@@ -338,7 +338,7 @@ func LegacyRequestCooldownStatus(status int) bool {
 func isTransientCooldownStatus(status int) bool {
 	switch status {
 	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway,
-		http.StatusServiceUnavailable, http.StatusGatewayTimeout, 520, 521, 522, 523, 524, 525, 526:
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusInsufficientStorage, 520, 521, 522, 523, 524, 525, 526:
 		return true
 	}
 	return false

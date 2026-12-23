@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -207,6 +208,66 @@ func TestCodexGatewaySchedulerEvidence(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Dec 20 2026, 14:02Z. A 507 hid the only account for a minute, like the 503s
+// and the 504 of that day.
+func TestCodexGatewayTransientStatusesKeepTheAccount(t *testing.T) {
+	for _, code := range []int{503, 504, 507} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			m := gatewayManager(t, 1, &customStreamMockExecutor{identifier: "codex"})
+			m.MarkResult(t.Context(), Result{AuthID: "gateway-0", Provider: "codex", Model: gatewayModel, Error: &Error{HTTPStatus: code, Message: "upstream failed"}})
+			a, _ := m.GetByID("gateway-0")
+			if blocked, _, until := isAuthBlockedForModelForRequest(t.Context(), a, gatewayModel, time.Now()); blocked {
+				t.Fatalf("the only account is hidden until %v", until)
+			}
+		})
+	}
+}
+
+// An overloaded model without a Retry-After is asked once per request, and the
+// client learns when to retry. Without the timer the capacity wait sent the
+// same request about 19 times.
+func TestCodexGatewayOverloadIsSentOnce(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				old := transientErrorCooldownSeconds.Swap(0)
+				defer transientErrorCooldownSeconds.Store(old)
+				m, _ := newCodexCapacityWaitTestManager(t, true, 1)
+				m.SetPluginScheduler(&fakePluginScheduler{acrossPriorities: true, pick: func(_ context.Context, r pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+					if len(r.Candidates) == 0 {
+						return pluginapi.SchedulerPickResponse{Handled: true, Reject: true, RejectHTTPStatus: 503, RejectCode: "auth_unavailable", RejectReason: "absent"}, true, nil
+					}
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: r.Candidates[0].ID}, true, nil
+				}})
+				sends := 0
+				fail := func(ctx context.Context) error {
+					sends++
+					executor.MarkUpstreamAttempt(ctx)
+					return overloadStatusError()
+				}
+				m.RegisterExecutor(&codexCapacityWaitTestExecutor{
+					customStreamMockExecutor: customStreamMockExecutor{identifier: "codex",
+						streamFn: func(ctx context.Context, _ *Auth, _ executor.Request, _ executor.Options) (*executor.StreamResult, error) {
+							return nil, fail(ctx)
+						}},
+					executeFn: func(ctx context.Context, _ *Auth, _ executor.Request) (executor.Response, error) {
+						return executor.Response{}, fail(ctx)
+					},
+				})
+				var err error
+				if stream {
+					_, err = m.ExecuteStream(context.Background(), []string{"codex"}, executor.Request{Model: capacityWaitTestModel}, executor.Options{})
+				} else {
+					_, err = m.Execute(context.Background(), []string{"codex"}, executor.Request{Model: capacityWaitTestModel}, executor.Options{})
+				}
+				if hint := retryAfterFromError(err); sends != 1 || statusCodeFromError(err) != 503 || hint == nil || *hint <= 0 {
+					t.Fatalf("sends=%d hint=%v err=%v", sends, hint, err)
+				}
+			})
+		})
 	}
 }
 
