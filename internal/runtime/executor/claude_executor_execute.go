@@ -297,7 +297,6 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	extraBetas, _ = extractAndRemoveBetasDoc(doc)
 	bodyForUpstream := doc.Bytes()
-	bodyForUpstream = e.applyPerTurnEffortIfEnabled(baseURL, originalPayload, bodyForUpstream)
 	body = bodyForUpstream
 	bodyForTranslation := bodyForUpstream
 	advisorState.FilterUnknownIDsFromFinalBody(bodyForUpstream)

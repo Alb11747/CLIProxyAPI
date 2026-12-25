@@ -141,11 +141,6 @@ type ClaudeConfig struct {
 	// KV) is active, session date pins are persisted permanently and
 	// session-date-pin-days is ignored.
 	SessionDatePinDays *int `yaml:"session-date-pin-days" json:"session-date-pin-days"`
-	// PerTurnEffort sends effort changes inside the conversation, as native
-	// Claude Code does outside gateway mode, so switching effort keeps the
-	// prompt cache. It applies to verified models on api.anthropic.com only.
-	// Default false sends requests unchanged.
-	PerTurnEffort bool `yaml:"per-turn-effort" json:"per-turn-effort"`
 	// OAuthIncludeCreateAPIKey controls whether new Claude OAuth authorization
 	// URLs request the org:create_api_key scope in addition to ClaudeOAuthScope.
 	// Nil defaults to true to match native Claude Code.
