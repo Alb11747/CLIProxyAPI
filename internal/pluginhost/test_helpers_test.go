@@ -278,6 +278,19 @@ func (l *testSymbolLookup) Call(ctx context.Context, method string, request []by
 			return nil, errEval
 		}
 		return marshalRPCResult(resp)
+	case pluginabi.MethodSchedulerRefusal:
+		if l.active.Capabilities.SchedulerRefusal == nil {
+			return nil, fmt.Errorf("missing scheduler refusal")
+		}
+		var req pluginapi.SchedulerRefusalRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errRefusal := l.active.Capabilities.SchedulerRefusal.Refusal(ctx, req)
+		if errRefusal != nil {
+			return nil, errRefusal
+		}
+		return marshalRPCResult(resp)
 	case pluginabi.MethodSessionBindingOutcome:
 		if l.active.Capabilities.SessionBindingOutcomeObserver == nil {
 			return nil, fmt.Errorf("missing session binding outcome observer")

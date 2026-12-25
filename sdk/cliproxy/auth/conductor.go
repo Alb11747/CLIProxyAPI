@@ -161,6 +161,12 @@ type PluginSchedulerContinuity interface {
 	EvaluateSchedulerContinuity(context.Context, pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error)
 }
 
+// PluginSchedulerRefusal is an optional interface implemented by schedulers that decide
+// what a request refused for the subscription gets.
+type PluginSchedulerRefusal interface {
+	RetryRefusal(context.Context, pluginapi.SchedulerRefusalRequest) bool
+}
+
 // PluginSessionBindingAdvisor is an optional interface implemented by plugin hosts
 // that advise native session affinity when creating or replacing a binding without
 // taking over full scheduling.

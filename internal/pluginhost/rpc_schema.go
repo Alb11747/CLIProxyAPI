@@ -32,6 +32,7 @@ type rpcCapabilities struct {
 	SchedulerCodexFundingV1                  bool                         `json:"scheduler_codex_funding_v1,omitempty"`
 	SchedulerPickCancel                      bool                         `json:"scheduler_pick_cancel,omitempty"`
 	SchedulerContinuity                      bool                         `json:"scheduler_continuity,omitempty"`
+	SchedulerRefusal                         bool                         `json:"scheduler_refusal,omitempty"`
 	SessionBindingAdvisor                    bool                         `json:"session_binding_advisor,omitempty"`
 	SessionBindingOutcomeObserver            bool                         `json:"session_binding_outcome_observer,omitempty"`
 	SessionBindingRestorer                   bool                         `json:"session_binding_restorer,omitempty"`
@@ -126,6 +127,11 @@ type rpcRequestInterceptRequest struct {
 
 type rpcSchedulerPickRequest struct {
 	pluginapi.SchedulerPickRequest
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+}
+
+type rpcSchedulerRefusalRequest struct {
+	pluginapi.SchedulerRefusalRequest
 	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 
@@ -318,6 +324,7 @@ func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 		SchedulerCodexFundingV1:                  caps.SchedulerCodexFundingV1,
 		SchedulerPickCancel:                      schedulerWantsPickCancel(caps),
 		SchedulerContinuity:                      caps.SchedulerContinuity != nil,
+		SchedulerRefusal:                         caps.SchedulerRefusal != nil,
 		SessionBindingAdvisor:                    caps.SessionBindingAdvisor != nil,
 		SessionBindingOutcomeObserver:            caps.SessionBindingAdvisor != nil && caps.SessionBindingOutcomeObserver != nil,
 		SessionBindingRestorer:                   caps.SessionBindingRestorer != nil,
