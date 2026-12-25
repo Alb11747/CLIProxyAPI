@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -353,6 +354,9 @@ type Options struct {
 	// CompactionHooks optionally allows plugins to take over local Responses compaction
 	// summary generation, capsule sealing, and replay expansion.
 	CompactionHooks *CompactionHooks
+	// RetryRefusal asks the scheduler plugin about a refusal for the subscription. True means
+	// that the request ends with a 503 the client repeats instead of the refusal.
+	RetryRefusal func(context.Context, pluginapi.SchedulerRefusalRequest) bool
 	// ExecutionLifecycle owns Home-dispatched execution resources. Executors must not add it to request metadata.
 	ExecutionLifecycle ExecutionLifecycle
 	// ProxyURL overrides the credential and global proxy for this execution only.

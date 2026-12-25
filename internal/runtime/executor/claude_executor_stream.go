@@ -359,6 +359,9 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			helps.RecordAPIResponseError(ctx, e.cfg, decErr)
 			msg := fmt.Sprintf("failed to decode error response body: %v", decErr)
 			helps.LogWithRequestID(ctx).Warn(msg)
+			if errRetry := helps.ClaudeRefusalRetry(ctx, auth, opts, httpResp.StatusCode, extractClaudeRateLimitHeaders(httpResp.Header)); errRetry != nil {
+				return nil, errRetry
+			}
 			errClassified := e.classifyUpstreamError(httpResp.StatusCode, httpResp.Header, []byte(msg))
 			if fastRequest {
 				return nil, wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, errClassified)
@@ -378,6 +381,9 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
 		if errClose := errBody.Close(); errClose != nil {
 			log.Errorf("response body close error: %v", errClose)
+		}
+		if errRetry := helps.ClaudeRefusalRetry(ctx, auth, opts, httpResp.StatusCode, extractClaudeRateLimitHeaders(httpResp.Header)); errRetry != nil {
+			return nil, errRetry
 		}
 		if fastRequest {
 			return nil, newClaudeFastDirectResponseError(httpResp, b)

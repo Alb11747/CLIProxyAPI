@@ -202,6 +202,9 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 	if resp.Capabilities.SchedulerContinuity {
 		plugin.Capabilities.SchedulerContinuity = adapter
 	}
+	if resp.Capabilities.SchedulerRefusal {
+		plugin.Capabilities.SchedulerRefusal = adapter
+	}
 	if schemaVersion >= pluginabi.SchemaVersionSessionBindingAdvisor && resp.Capabilities.SessionBindingAdvisor {
 		plugin.Capabilities.SessionBindingAdvisor = adapter
 		if resp.Capabilities.SchedulerPickCancel {
@@ -703,6 +706,15 @@ func (a *rpcPluginAdapter) Pick(ctx context.Context, req pluginapi.SchedulerPick
 
 func (a *rpcPluginAdapter) Continuity(ctx context.Context, req pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, error) {
 	return callPlugin[pluginapi.SchedulerContinuityResponse](ctx, a.client, pluginabi.MethodSchedulerContinuity, req)
+}
+
+func (a *rpcPluginAdapter) Refusal(ctx context.Context, req pluginapi.SchedulerRefusalRequest) (pluginapi.SchedulerRefusalResponse, error) {
+	callbackID, closeCallback := a.openHostCallbackContext(ctx)
+	defer closeCallback()
+	return callPlugin[pluginapi.SchedulerRefusalResponse](ctx, a.client, pluginabi.MethodSchedulerRefusal, rpcSchedulerRefusalRequest{
+		SchedulerRefusalRequest: req,
+		HostCallbackID:          callbackID,
+	})
 }
 
 func (a *rpcPluginAdapter) RouteModel(ctx context.Context, req pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, error) {

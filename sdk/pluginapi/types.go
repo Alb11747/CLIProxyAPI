@@ -112,6 +112,8 @@ type Capabilities struct {
 	// SchedulerContinuity optionally evaluates bounded pre-admission continuity when
 	// eligible Codex credentials are waiting for quota recovery or after a pre-output 429.
 	SchedulerContinuity SchedulerContinuity
+	// SchedulerRefusal optionally answers a Claude 429 for the subscription before the host acts on it.
+	SchedulerRefusal SchedulerRefusal
 	// SessionBindingAdvisor optionally advises native session affinity when creating
 	// or replacing a session binding without taking over full scheduling or disabling
 	// host.affinity.lookup (schema v14+). It reuses the scheduler.pick RPC transport
@@ -1073,6 +1075,43 @@ const (
 // for Codex requests. Implementations must be nonblocking.
 type SchedulerContinuity interface {
 	Continuity(context.Context, SchedulerContinuityRequest) (SchedulerContinuityResponse, error)
+}
+
+// SchedulerRefusalAction selects what a request refused for the subscription gets.
+type SchedulerRefusalAction string
+
+const (
+	// SchedulerRefusalPass handles the 429 of the provider as if no plugin had been asked.
+	SchedulerRefusalPass SchedulerRefusalAction = "pass"
+	// SchedulerRefusalRetry answers the request with a 503 that has no Retry-After, puts no cooldown
+	// on the credential and tries no other one, so that the client soon repeats the request.
+	SchedulerRefusalRetry SchedulerRefusalAction = "503"
+)
+
+// SchedulerRefusal is asked when Claude refuses a request because a usage window of the
+// subscription is used up. The request waits for the answer, which must come within the
+// timeout of the host (15 seconds).
+type SchedulerRefusal interface {
+	Refusal(context.Context, SchedulerRefusalRequest) (SchedulerRefusalResponse, error)
+}
+
+// SchedulerRefusalRequest describes one refused request without credential documents.
+type SchedulerRefusalRequest struct {
+	// Provider identifies the auth provider.
+	Provider string `json:"provider"`
+	// AuthID identifies the auth record that was refused.
+	AuthID string `json:"auth_id"`
+	// RequestID is the lifecycle identifier, matching SchedulerPickRequest.
+	RequestID string `json:"request_id,omitempty"`
+	// Attempt is the credential-selection ordinal, matching SchedulerPickRequest.
+	Attempt int `json:"attempt,omitempty"`
+	// Headers holds only the rate-limit headers of the refusal.
+	Headers http.Header `json:"headers"`
+}
+
+// SchedulerRefusalResponse returns the action for one refused request.
+type SchedulerRefusalResponse struct {
+	Action SchedulerRefusalAction `json:"action"`
 }
 
 // SchedulerContinuityCandidate describes one model/request-eligible auth candidate

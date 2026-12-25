@@ -168,6 +168,8 @@ type Host struct {
 	usageDrainWaitHook func(pluginID string)
 	// usageBackpressureWaitHook, set by tests, runs when dispatchPluginUsageRecord blocks on a full pending queue.
 	usageBackpressureWaitHook func(pluginID string)
+	// schedulerRefusalTimeout, set by tests, replaces the constant of the same name.
+	schedulerRefusalTimeout time.Duration
 	// schedulerReloadWaitHook, set by tests, runs when PickAuth waits for an in-progress plugin reload.
 	schedulerReloadWaitHook func(pluginID string)
 }
@@ -1790,6 +1792,7 @@ func validPlugin(plugin pluginapi.Plugin) bool {
 		caps.FrontendAuthProvider != nil ||
 		caps.Scheduler != nil ||
 		caps.SchedulerContinuity != nil ||
+		caps.SchedulerRefusal != nil ||
 		caps.SessionBindingAdvisor != nil ||
 		caps.SessionBindingRestorer != nil ||
 		caps.ModelRouter != nil ||

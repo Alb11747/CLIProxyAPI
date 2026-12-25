@@ -139,6 +139,10 @@ const (
 	MethodSchedulerPickCancel = "scheduler.pick.cancel"
 	// MethodSchedulerContinuity asks a scheduler plugin whether a request should proceed, wait, or disable continuity.
 	MethodSchedulerContinuity = "scheduler.continuity"
+	// MethodSchedulerRefusal asks a scheduler plugin what a request refused for the subscription gets.
+	// It is announced by capabilities.scheduler_refusal, needs no schema version and exists only in the
+	// JSON transport.
+	MethodSchedulerRefusal = "scheduler.refusal"
 	// MethodSessionBindingOutcome delivers the terminal native session-binding outcome for an advisor recommendation.
 	MethodSessionBindingOutcome = "session_binding.outcome"
 	// MethodSessionBindingRestoreLookup asks an opted-in plugin for a pre-restart explicit binding suggestion.
