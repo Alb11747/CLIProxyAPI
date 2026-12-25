@@ -1551,10 +1551,34 @@ func schedulerProviders(provider string, providers []string) []string {
 	return out
 }
 
+// Called under the same read lock and timestamp as eligibility. These are
+// recheck hints for the router, never additional selectable credentials.
+func (m *Manager) codexSchedulerBlocks(ctx context.Context, selector Selector, candidates []*Auth, model string, now time.Time, headers http.Header) map[string]any {
+	var blocks map[string]any
+	weighted := UnwrapWeightedRoundRobinSelector(selector) != nil
+	for _, a := range candidates {
+		if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "codex") || (weighted && authWeight(a) <= 0) {
+			continue
+		}
+		key := m.selectionModelForAuth(a, model)
+		blocked, reason, until := isAuthBlockedForModelForRequest(ctx, a, key, now, headers)
+		if !blocked || reason == blockReasonDisabled || !until.After(now) {
+			continue
+		}
+		if blocks == nil {
+			blocks = make(map[string]any)
+		}
+		blocks[a.ID] = map[string]any{"model": model, "reason": "host_cooldown", "retry_at": until.UTC().Format(time.RFC3339Nano)}
+	}
+	return blocks
+}
+
 func schedulerOptions(opts cliproxyexecutor.Options) pluginapi.SchedulerOptions {
+	metadata := cloneSchedulerAnyMap(opts.Metadata)
+	delete(metadata, pluginapi.CodexCooldownsKey)
 	return pluginapi.SchedulerOptions{
 		Headers:  cloneHTTPHeader(opts.Headers),
-		Metadata: cloneSchedulerAnyMap(opts.Metadata),
+		Metadata: metadata,
 	}
 }
 
@@ -1666,7 +1690,7 @@ func filterAuthsExcluding(auths []*Auth, excluded map[string]struct{}) []*Auth {
 	return filtered
 }
 
-func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginScheduler, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth, capacityCooldowns map[string]capacityCooldown) (*Auth, bool, map[string]struct{}, error) {
+func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginScheduler, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth, capacityCooldowns map[string]capacityCooldown, hostBlocks map[string]any) (*Auth, bool, map[string]struct{}, error) {
 	retry := quotaRetryFromContext(ctx)
 	if scheduler == nil {
 		clearSchedulerSelectionID(opts.Metadata)
@@ -1700,6 +1724,12 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		Stream:      opts.Stream,
 		Options:     schedulerOptions(opts),
 		Candidates:  schedulerAuthCandidates(candidates),
+	}
+	if len(hostBlocks) > 0 {
+		if req.Options.Metadata == nil {
+			req.Options.Metadata = make(map[string]any)
+		}
+		req.Options.Metadata[pluginapi.CodexCooldownsKey] = hostBlocks
 	}
 	delete(req.Options.Metadata, "claude_capacity_retry")
 	delete(req.Options.Metadata, subscriptionRetryFromKey)
@@ -2982,6 +3012,10 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		accountingAuths = fullAvailable
 	}
 	affinitySnapshots := cloneAuthSlice(affinityCandidates)
+	var hostBlocks map[string]any
+	if pluginSchedulerActive && len(available) < len(candidates) {
+		hostBlocks = m.codexSchedulerBlocks(ctx, selector, candidates, model, now, opts.Headers)
+	}
 	m.mu.RUnlock()
 
 	var (
@@ -2991,7 +3025,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		errPick  error
 	)
 	if !isAntigravityKeepalive {
-		selected, handled, excluded, errPick = m.pickViaPluginScheduler(ctx, pluginScheduler, provider, []string{provider}, model, opts, tried, available, nil)
+		selected, handled, excluded, errPick = m.pickViaPluginScheduler(ctx, pluginScheduler, provider, []string{provider}, model, opts, tried, available, nil, hostBlocks)
 	}
 	effectiveTried := mergeTriedAuthIDs(tried, excluded)
 	if errPick != nil {
@@ -3577,6 +3611,10 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		accountingAuths = fullAvailable
 	}
 	affinitySnapshots := cloneAuthSlice(affinityCandidates)
+	var hostBlocks map[string]any
+	if pluginSchedulerActive && len(available) < len(candidates) {
+		hostBlocks = m.codexSchedulerBlocks(ctx, selector, candidates, model, now, opts.Headers)
+	}
 	m.mu.RUnlock()
 
 	var (
@@ -3586,7 +3624,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		errPick  error
 	)
 	if !isAntigravityKeepalive {
-		selected, handled, excluded, errPick = m.pickViaPluginScheduler(ctx, pluginScheduler, "mixed", providers, model, opts, tried, append(append([]*Auth(nil), available...), capacityCandidates...), capacityCooldowns)
+		selected, handled, excluded, errPick = m.pickViaPluginScheduler(ctx, pluginScheduler, "mixed", providers, model, opts, tried, append(append([]*Auth(nil), available...), capacityCandidates...), capacityCooldowns, hostBlocks)
 	}
 	effectiveTried := mergeTriedAuthIDs(tried, excluded)
 	if errPick != nil {

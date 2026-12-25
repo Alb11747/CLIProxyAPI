@@ -2389,6 +2389,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	now := time.Now()
 	// A 401 condemns the access token, except one a -and-cooldown rule matched, an alternate/downscoped token 401, or a non-refreshable terminal 401.
 	rejectsToken := rejectsAccessToken(result)
+	// Query plugin state before taking the mutation locks. Standalone SDK
+	// users retain the upstream default cooldown.
+	scheduledTransient := !result.Success && isTransientCooldownStatus(statusCodeFromResult(result.Error)) && m.hasPluginScheduler()
 
 	releaseMutation := m.lockAuthMutation(result.AuthID)
 	defer releaseMutation()
@@ -2441,7 +2444,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
 		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
-		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
+		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, scheduledTransient, m.currentExecutionSeq)
 		scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
 		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
 		recheckRefresh = effect.recheckRefresh
@@ -2515,7 +2518,23 @@ func rejectsAccessToken(result Result) bool {
 	return !result.Success && (result.Error == nil || (result.Error.Code != ErrorCodeForceCooldown && result.Error.Code != ErrorCodeAlternateTokenUnauthorized && result.Error.Code != ErrorCodeTerminalUnauthorized && result.Error.Code != antigravityTerminalOAuthGrantCode)) && !shouldSkipCredentialCooldown(result.Error) && (statusCodeFromResult(result.Error) == http.StatusUnauthorized || isUnauthorizedError(result.Error))
 }
 
-func applyCredentialResult(ctx context.Context, auth *Auth, result Result, modelKey string, now time.Time, responseHeaders http.Header, policy CredentialResultPolicy, rejectsToken bool, currentSeq func() uint64) credentialResultEffect {
+// A local default timer is not evidence that a Codex credential is unusable.
+// Publishing it here removes even the sole bound account from every session's
+// scheduler input. Keep explicit policy, provider hints and hard failures.
+// An overloaded model keeps its timer too: it is what stops the capacity wait
+// from sending the same request again and again.
+func codexLocalTransient(auth *Auth, result Result, policy CredentialResultPolicy, rejectsToken bool) bool {
+	e := result.Error
+	return e != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") && policy.TransientErrorCooldownSeconds == 0 &&
+		isTransientCooldownStatus(statusCodeFromResult(e)) && !result.CredentialScope && !rejectsToken &&
+		(result.RetryAfter == nil || *result.RetryAfter <= 0) && !isForceCooldownError(e) &&
+		!isModelSupportResultError(e) && !isCloudflareChallengeResultError(e) &&
+		!isInvalidGrantResultError(e) && !isCreditBalanceTooLowResultError(e) &&
+		!isTOSViolationResultError(e) && !isTransientRateLimitResultError(e) &&
+		!isCodexCapacityFailure(e)
+}
+
+func applyCredentialResult(ctx context.Context, auth *Auth, result Result, modelKey string, now time.Time, responseHeaders http.Header, policy CredentialResultPolicy, rejectsToken, scheduledTransient bool, currentSeq func() uint64) credentialResultEffect {
 	var effect credentialResultEffect
 	result.Model = modelKey
 	if policy.FeedbackStale(auth, result, nil) {
@@ -2613,7 +2632,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		} else {
 			clearAuthStateOnSuccess(auth, now)
 		}
-	} else {
+	} else if !scheduledTransient || !codexLocalTransient(auth, result, policy, rejectsToken) {
 		if modelKey != "" {
 			if auth.Disabled || auth.Status == StatusDisabled {
 				// A disabled credential (operator action or terminal TOS) is

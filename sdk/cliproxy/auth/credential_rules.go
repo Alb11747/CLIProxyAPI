@@ -99,7 +99,7 @@ func ApplyCredentialResult(auth *Auth, result Result, now time.Time, policy Cred
 	if auth == nil || now.IsZero() {
 		return false
 	}
-	effect := applyCredentialResult(context.Background(), auth, result, result.Model, now, nil, policy, rejectsAccessToken(result), func() uint64 { return 0 })
+	effect := applyCredentialResult(context.Background(), auth, result, result.Model, now, nil, policy, rejectsAccessToken(result), false, func() uint64 { return 0 })
 	return effect.credentialScope
 }
 
@@ -338,7 +338,7 @@ func LegacyRequestCooldownStatus(status int) bool {
 func isTransientCooldownStatus(status int) bool {
 	switch status {
 	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway,
-		http.StatusServiceUnavailable, http.StatusGatewayTimeout, 520, 521, 522, 523, 524, 525, 526:
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusInsufficientStorage, 520, 521, 522, 523, 524, 525, 526:
 		return true
 	}
 	return false

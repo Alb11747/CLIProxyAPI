@@ -653,7 +653,13 @@ func matchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Co
 	if _, rejected := errors.AsType[antigravityTargetRejectedError](err); rejected {
 		return "", false
 	}
-	return MatchRequestScopedErrorRules(extractRequestScopedErrorRules(auth, cfg), err)
+	action, matched := MatchRequestScopedErrorRules(extractRequestScopedErrorRules(auth, cfg), err)
+	if !matched && auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") && statusCodeFromError(err) == http.StatusGatewayTimeout {
+		// The gateway may have timed out after upstream accepted the request.
+		// Stop replay without rewriting its failure classification or Retry-After.
+		return codexGatewayStop, true
+	}
+	return action, matched
 }
 
 func applyRequestScopedActionToResult(err error, action string, okAction bool, result *Result) {
@@ -762,8 +768,11 @@ func wrapRequestScopedContinueError(err error) error {
 	return requestScopedContinueError{error: err}
 }
 
+// Internal only. Unlike configured stop actions this leaves credential feedback intact.
+const codexGatewayStop = "codex-gateway-stop"
+
 func isRequestScopedStop(action string, okAction bool) bool {
-	return okAction && (action == RequestScopedActionStop || action == RequestScopedActionStopAndCooldown)
+	return okAction && (action == codexGatewayStop || action == RequestScopedActionStop || action == RequestScopedActionStopAndCooldown)
 }
 
 func shouldWrapRequestScopedContinueError(provider string, err error, action string, okAction bool) bool {
