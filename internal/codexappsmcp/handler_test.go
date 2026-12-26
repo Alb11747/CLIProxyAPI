@@ -2,6 +2,7 @@ package codexappsmcp
 
 import (
 	"context"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -84,8 +85,14 @@ func codexAuth(id, account string) *cliproxyauth.Auth {
 	return &cliproxyauth.Auth{
 		ID:       id,
 		Provider: "codex",
-		Metadata: map[string]any{"type": "codex", "access_token": "synthetic-" + id, "account_id": account},
+		Metadata: map[string]any{"type": "codex", "access_token": accessToken("user-"+account, account), "account_id": account},
 	}
+}
+
+// accessToken builds an unsigned token with the account claims of a ChatGPT sign-in.
+func accessToken(user, account string) string {
+	claims := `{"https://api.openai.com/auth":{"chatgpt_account_id":"` + account + `","chatgpt_account_user_id":"` + user + "__" + account + `"}}`
+	return "e30." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".synthetic"
 }
 
 func jsonResponse(status int, body string, headers ...string) *http.Response {
@@ -143,8 +150,8 @@ func newHarness(t *testing.T) *harness {
 	hs.cfg = config.CodexAppsMCPConfig{
 		Enabled: true,
 		Bindings: []config.CodexAppsMCPBinding{
-			{CallerSHA256: CallerHash(keyA), AuthID: authA, AllowedTools: []string{"gmail_search", "gmail_send", "calendar_create"}},
-			{CallerSHA256: CallerHash(keyB), AuthID: authB, AllowedTools: []string{"drive_read"}},
+			{CallerSHA256: CallerHash(keyA), AuthID: authA, AccountUserID: "user-acct-a__acct-a", AllowedTools: []string{"gmail_search", "gmail_send", "calendar_create"}},
+			{CallerSHA256: CallerHash(keyB), AuthID: authB, AccountUserID: "user-acct-b__acct-b", AllowedTools: []string{"drive_read"}},
 		},
 	}
 	hs.h = New(func() config.CodexAppsMCPConfig {
@@ -621,7 +628,7 @@ func TestCallRecovery(t *testing.T) {
 	if hs.up.count("tools/list") != 1 || hs.up.count("tools/call") != 2 {
 		t.Fatal("expected one shared listing")
 	}
-	hs.cfg.Bindings[0].AuthID = authB
+	hs.cfg.Bindings[0].AuthID, hs.cfg.Bindings[0].AccountUserID = authB, hs.cfg.Bindings[1].AccountUserID
 	hs.cfg.Bindings[1].AllowedTools = []string{"gmail_search"}
 	hs.up.reply = func(r recorded) *http.Response {
 		if ojson.Get(r.body, "method").String() == "tools/list" {
@@ -701,5 +708,101 @@ func TestListingMaximumAge(t *testing.T) {
 	hs.now = hs.now.Add(time.Minute)
 	if w := hs.do(http.MethodPost, keyA, sid, call("gmail_search")); rpcErrorCode(w.Body.String()) != -32602 || hs.up.count("tools/list") != 2 || hs.up.count("tools/call") != 1 {
 		t.Fatal("stale read permission survived")
+	}
+}
+
+// Another account's sign-in under the same file name must not be reachable,
+// neither by a running session nor by a new one. The client reinitializes on
+// its own, so ending the session alone would not be enough.
+func TestOtherAccountUnderSameAuthID(t *testing.T) {
+	other := codexAuth(authA, "acct-b")
+	sameWorkspace := codexAuth(authA, "acct-a")
+	sameWorkspace.Metadata["access_token"] = accessToken("user-other", "acct-a")
+	mixed := codexAuth(authA, "acct-a")
+	mixed.Metadata["account_id"] = "acct-b"
+	opaque := codexAuth(authA, "acct-a")
+	opaque.Metadata["access_token"] = "opaque"
+	for name, replaced := range map[string]*cliproxyauth.Auth{
+		"other account": other, "other user in the same workspace": sameWorkspace,
+		"account header differs from token": mixed, "token without claims": opaque,
+	} {
+		t.Run(name, func(t *testing.T) {
+			hs := newHarness(t)
+			sid := hs.initialize(keyA)
+			hs.listTools(keyA, sid)
+			hs.up.auths[authA] = replaced
+			before := len(hs.up.requests)
+			if w := hs.do(http.MethodPost, keyA, sid, call("gmail_search")); w.Code != http.StatusForbidden {
+				t.Fatalf("running session status = %d, want 403", w.Code)
+			}
+			if w := hs.do(http.MethodPost, keyA, "", initBody); w.Code != http.StatusForbidden {
+				t.Fatalf("new session status = %d, want 403", w.Code)
+			}
+			if len(hs.up.requests) != before {
+				t.Fatal("request sent with another account's credential")
+			}
+			// The ended session stays ended when the bound account is back.
+			hs.up.auths[authA] = codexAuth(authA, "acct-a")
+			if w := hs.listTools(keyA, sid); w.Code != http.StatusNotFound {
+				t.Fatalf("old session status = %d, want 404", w.Code)
+			}
+		})
+	}
+}
+
+func TestTokenRefreshKeepsSession(t *testing.T) {
+	hs := newHarness(t)
+	sid := hs.initialize(keyA)
+	refreshed := codexAuth(authA, "acct-a")
+	refreshed.Metadata["access_token"] = refreshed.Metadata["access_token"].(string) + "-new"
+	hs.up.auths[authA] = refreshed
+	if w := hs.do(http.MethodPost, keyA, sid, call("gmail_search")); w.Code != 200 || !ojson.Get(w.Body.String(), "result").Exists() {
+		t.Fatalf("status after refresh = %d %s", w.Code, w.Body.String())
+	}
+}
+
+// The automatic listing before a call can take a while, so the credential is
+// looked up again after it.
+func TestCredentialChangeDuringDiscovery(t *testing.T) {
+	disabled := codexAuth(authA, "acct-a")
+	disabled.Disabled = true
+	for name, replaced := range map[string]*cliproxyauth.Auth{"other account": codexAuth(authA, "acct-b"), "disabled": disabled} {
+		t.Run(name, func(t *testing.T) {
+			hs := newHarness(t)
+			sid := hs.initialize(keyA)
+			hs.up.reply = func(r recorded) *http.Response {
+				if ojson.Get(r.body, "method").String() == "tools/list" {
+					hs.up.mu.Lock()
+					hs.up.auths[authA] = replaced
+					hs.up.mu.Unlock()
+				}
+				return defaultReply(r)
+			}
+			if w := hs.do(http.MethodPost, keyA, sid, call("gmail_search")); w.Code != http.StatusForbidden || hs.up.count("tools/call") != 0 {
+				t.Fatalf("status = %d, calls = %d", w.Code, hs.up.count("tools/call"))
+			}
+		})
+	}
+}
+
+// Rebinding to another account in the same file must not reuse the old
+// account's upstream session or listing.
+func TestRebindToOtherAccountInSameFile(t *testing.T) {
+	hs := newHarness(t)
+	sid := hs.initialize(keyA)
+	hs.listTools(keyA, sid)
+	hs.up.auths[authA] = codexAuth(authA, "acct-b")
+	hs.cfg.Bindings[0].AccountUserID = "user-acct-b__acct-b"
+	if w := hs.listTools(keyA, sid); w.Code != http.StatusNotFound {
+		t.Fatalf("old session status = %d, want 404", w.Code)
+	}
+	sid = hs.initialize(keyA)
+	hs.do(http.MethodPost, keyA, sid, call("gmail_search"))
+	if hs.up.count("tools/list") != 2 {
+		t.Fatal("listing crossed accounts")
+	}
+	hs.cfg.Bindings[0].AccountUserID = ""
+	if w := hs.do(http.MethodPost, keyA, "", initBody); w.Code != http.StatusForbidden {
+		t.Fatalf("binding without account status = %d, want 403", w.Code)
 	}
 }

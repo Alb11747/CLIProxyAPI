@@ -1415,6 +1415,7 @@ oauth:
       #   bindings:
       #     - caller-sha256: "<lowercase hex sha256 of the client API key>"
       #       auth-id: "codex-user@example.com.json"
+      #       account-user-id: "<chatgpt_account_user_id claim of its access token>"
       #       allowed-tools: ["<exact upstream tool name>"]
 
       # Default headers for Codex OAuth model requests.

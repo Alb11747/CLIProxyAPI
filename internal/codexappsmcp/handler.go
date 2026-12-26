@@ -8,8 +8,10 @@
 // that fails closed:
 //
 //   - Each client API key must have an explicit binding to exactly one Codex
-//     OAuth auth. Routing, pins, fallback and reinitialization never select a
-//     different identity.
+//     OAuth auth and the ChatGPT account in it. The auth ID is only a file
+//     name, so the access token sent must also belong to the bound account.
+//     Routing, pins, fallback and reinitialization never select a different
+//     identity.
 //   - Sessions are proxy-owned, bound to caller and auth, idle-limited and
 //     capped per caller. Every request rechecks the binding and the auth.
 //   - Only initialize, ping, tools/list, tools/call and two notifications are
@@ -30,6 +32,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -38,6 +41,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -106,7 +110,7 @@ func IsGatewayRequest(ctx context.Context, req *http.Request) bool {
 
 type session struct {
 	callerHash string
-	authID     string
+	identity   string
 	upstreamID string
 	lastUsed   time.Time
 }
@@ -116,7 +120,7 @@ type listing struct {
 	tools      map[string]struct{}
 }
 
-type toolOwner struct{ callerHash, authID string }
+type toolOwner struct{ callerHash, identity string }
 
 // Handler serves the gateway route.
 type Handler struct {
@@ -199,8 +203,8 @@ func findBinding(cfg config.CodexAppsMCPConfig, callerHash string) (config.Codex
 		found = b
 		matches++
 	}
-	if matches == 1 && strings.TrimSpace(found.AuthID) == "" {
-		log.Warn("codex apps mcp: binding without auth-id; denying")
+	if matches == 1 && (strings.TrimSpace(found.AuthID) == "" || strings.TrimSpace(found.AccountUserID) == "") {
+		log.Warn("codex apps mcp: binding without auth-id or account-user-id; denying")
 		return config.CodexAppsMCPBinding{}, false
 	}
 	if matches != 1 {
@@ -210,7 +214,14 @@ func findBinding(cfg config.CodexAppsMCPConfig, callerHash string) (config.Codex
 		return config.CodexAppsMCPBinding{}, false
 	}
 	found.AuthID = strings.TrimSpace(found.AuthID)
+	found.AccountUserID = strings.TrimSpace(found.AccountUserID)
 	return found, true
+}
+
+// identityOf keys sessions and listings, so that rebinding a caller to another
+// auth or to another account in the same auth file ends them.
+func identityOf(b config.CodexAppsMCPBinding) string {
+	return b.AuthID + "\n" + b.AccountUserID
 }
 
 func isSHA256Hex(s string) bool {
@@ -225,16 +236,50 @@ func isSHA256Hex(s string) bool {
 	return true
 }
 
-// usableAuth rechecks that the bound auth is a present, enabled Codex OAuth auth.
-func (h *Handler) usableAuth(authID string) (*cliproxyauth.Auth, bool) {
-	auth, ok := h.upstream.Lookup(authID)
+// usableAuth rechecks that the bound auth is a present, enabled Codex OAuth
+// auth that still holds the bound account. Another account's sign-in can land
+// under the same file name.
+func (h *Handler) usableAuth(binding config.CodexAppsMCPBinding) (*cliproxyauth.Auth, bool) {
+	auth, ok := h.upstream.Lookup(binding.AuthID)
 	if !ok || auth == nil || auth.Disabled || auth.Status == cliproxyauth.StatusDisabled {
 		return nil, false
 	}
 	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") || auth.AuthKind() != cliproxyauth.AuthKindOAuth {
 		return nil, false
 	}
+	if !holdsAccount(auth, binding.AccountUserID) {
+		log.Warn("codex apps mcp: credential does not hold the bound account; denying")
+		return nil, false
+	}
 	return auth, true
+}
+
+// holdsAccount reads the claims of the access token that will be sent, because
+// file name, email and other metadata can disagree with it. The signature is
+// not checked: the token comes from the proxy's own credential store.
+func holdsAccount(auth *cliproxyauth.Auth, accountUserID string) bool {
+	token, _ := auth.Metadata["access_token"].(string)
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 {
+		return false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return false
+	}
+	var claims struct {
+		Auth struct {
+			AccountID     string `json:"chatgpt_account_id"`
+			AccountUserID string `json:"chatgpt_account_user_id"`
+		} `json:"https://api.openai.com/auth"`
+	}
+	if json.Unmarshal(payload, &claims) != nil {
+		return false
+	}
+	// send puts the metadata account in the Chatgpt-Account-Id header.
+	accountID, _ := auth.Metadata["account_id"].(string)
+	return claims.Auth.AccountUserID != "" && claims.Auth.AccountUserID == accountUserID &&
+		claims.Auth.AccountID == strings.TrimSpace(accountID)
 }
 
 func (h *Handler) handlePost(c *gin.Context, callerHash string, binding config.CodexAppsMCPBinding) {
@@ -269,13 +314,13 @@ func (h *Handler) handlePost(c *gin.Context, callerHash string, binding config.C
 			writeHTTPError(c, http.StatusBadRequest, "Mcp-Session-Id header required")
 			return
 		}
-		sess = h.session(sessionID, callerHash, binding.AuthID)
+		sess = h.session(sessionID, callerHash, identityOf(binding))
 		if sess == nil {
 			writeHTTPError(c, http.StatusNotFound, "session not found")
 			return
 		}
 	}
-	auth, ok := h.usableAuth(binding.AuthID)
+	auth, ok := h.usableAuth(binding)
 	if !ok {
 		if sessionID != "" {
 			h.dropSession(sessionID)
@@ -296,7 +341,7 @@ func (h *Handler) handlePost(c *gin.Context, callerHash string, binding config.C
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), upstreamTimeout)
 	defer cancel()
-	owner := toolOwner{callerHash, binding.AuthID}
+	owner := toolOwner{callerHash, identityOf(binding)}
 	if msg.method == "tools/call" {
 		name := msg.params.Get("name").String()
 		listed, permitted := h.toolPermitted(owner, name)
@@ -309,9 +354,14 @@ func (h *Handler) handlePost(c *gin.Context, callerHash string, binding config.C
 		// Reading the body or discovering tools may span a config reload.
 		cfg := h.config()
 		current, bound := findBinding(cfg, callerHash)
-		if !cfg.Enabled || !bound || current.AuthID != binding.AuthID {
+		if !cfg.Enabled || !bound || identityOf(current) != identityOf(binding) {
 			h.dropSession(sessionID)
 			writeHTTPError(c, http.StatusForbidden, "Codex Apps binding unavailable")
+			return
+		}
+		if auth, ok = h.usableAuth(current); !ok {
+			h.dropSession(sessionID)
+			writeHTTPError(c, http.StatusForbidden, "bound Codex credential is unavailable")
 			return
 		}
 		if !permitted || !contains(current.AllowedTools, name) {
@@ -352,7 +402,7 @@ func (h *Handler) handlePost(c *gin.Context, callerHash string, binding config.C
 	case "initialize":
 		out, err = filterInitialize(raw)
 		if err == nil && ojson.ParseBytes(raw).Get("result").Exists() {
-			newID, errSession := h.createSession(callerHash, binding.AuthID, resp.Header.Get(sessionHeader))
+			newID, errSession := h.createSession(callerHash, identityOf(binding), resp.Header.Get(sessionHeader))
 			if errSession != nil {
 				writeHTTPError(c, http.StatusInternalServerError, "failed to create session")
 				return
@@ -381,14 +431,14 @@ func (h *Handler) handleDelete(c *gin.Context, callerHash string, binding config
 		writeHTTPError(c, http.StatusBadRequest, "Mcp-Session-Id header required")
 		return
 	}
-	sess := h.session(sessionID, callerHash, binding.AuthID)
+	sess := h.session(sessionID, callerHash, identityOf(binding))
 	if sess == nil {
 		writeHTTPError(c, http.StatusNotFound, "session not found")
 		return
 	}
 	h.dropSession(sessionID)
 	if sess.upstreamID != "" {
-		if auth, ok := h.usableAuth(binding.AuthID); ok {
+		if auth, ok := h.usableAuth(binding); ok {
 			ctx, cancel := context.WithTimeout(c.Request.Context(), upstreamTimeout)
 			defer cancel()
 			resp, err := h.send(ctx, auth, http.MethodDelete, nil, sess.upstreamID, c.GetHeader(protocolHeader))
@@ -476,7 +526,7 @@ func (h *Handler) upstreamStatusOK(c *gin.Context, resp *http.Response, sessionI
 	return true
 }
 
-func (h *Handler) session(id, callerHash, authID string) *session {
+func (h *Handler) session(id, callerHash, identity string) *session {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.sweepLocked()
@@ -484,10 +534,10 @@ func (h *Handler) session(id, callerHash, authID string) *session {
 	if sess == nil {
 		return nil
 	}
-	if sess.callerHash != callerHash || sess.authID != authID {
+	if sess.callerHash != callerHash || sess.identity != identity {
 		// A session never changes caller or identity. A binding moved to
-		// another auth also ends the session.
-		if sess.authID != authID && sess.callerHash == callerHash {
+		// another auth or account also ends the session.
+		if sess.identity != identity && sess.callerHash == callerHash {
 			delete(h.sessions, id)
 		}
 		return nil
@@ -519,7 +569,7 @@ func (h *Handler) sweepLocked() {
 	}
 }
 
-func (h *Handler) createSession(callerHash, authID, upstreamID string) (string, error) {
+func (h *Handler) createSession(callerHash, identity, upstreamID string) (string, error) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
@@ -547,7 +597,7 @@ func (h *Handler) createSession(callerHash, authID, upstreamID string) (string, 
 	}
 	h.sessions[id] = &session{
 		callerHash: callerHash,
-		authID:     authID,
+		identity:   identity,
 		upstreamID: strings.TrimSpace(upstreamID),
 		lastUsed:   now,
 	}
@@ -570,7 +620,7 @@ func (h *Handler) discover(c *gin.Context, ctx context.Context, auth *cliproxyau
 	raw, err := readResponseMessage(resp, `"gateway-list"`)
 	if err == nil && ojson.ParseBytes(raw).Get("result").Exists() {
 		if _, names, errFilter := filterToolsList(raw, allowed); errFilter == nil {
-			h.recordTools(toolOwner{sess.callerHash, sess.authID}, names, false)
+			h.recordTools(toolOwner{sess.callerHash, sess.identity}, names, false)
 			return true
 		}
 	}

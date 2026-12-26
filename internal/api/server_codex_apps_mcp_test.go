@@ -17,7 +17,7 @@ func TestCodexAppsMCPRouteUsesClientAuthAndBinding(t *testing.T) {
 	cfg := &proxyconfig.Config{SDKConfig: sdkconfig.SDKConfig{APIKeys: []string{"test-key", "other-key"}}}
 	cfg.Codex.AppsMCP = proxyconfig.CodexAppsMCPConfig{
 		Enabled:  true,
-		Bindings: []proxyconfig.CodexAppsMCPBinding{{CallerSHA256: codexappsmcp.CallerHash("test-key"), AuthID: "missing-codex.json"}},
+		Bindings: []proxyconfig.CodexAppsMCPBinding{{CallerSHA256: codexappsmcp.CallerHash("test-key"), AuthID: "missing-codex.json", AccountUserID: "user-a__acct-a"}},
 	}
 	server := newTestServerWithConfig(t, cfg)
 	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`

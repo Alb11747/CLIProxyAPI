@@ -506,6 +506,9 @@ type CodexAppsMCPBinding struct {
 	CallerSHA256 string `yaml:"caller-sha256" json:"caller-sha256"`
 	// AuthID is the auth ID (file name) of the Codex OAuth credential.
 	AuthID string `yaml:"auth-id" json:"auth-id"`
+	// AccountUserID is the chatgpt_account_user_id claim of the credential's
+	// access token. Access is denied if the file holds another account.
+	AccountUserID string `yaml:"account-user-id" json:"account-user-id"`
 	// AllowedTools lists exact upstream tool names. Empty allows no tools.
 	AllowedTools []string `yaml:"allowed-tools,omitempty" json:"allowed-tools,omitempty"`
 }
