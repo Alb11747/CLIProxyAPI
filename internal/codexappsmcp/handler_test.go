@@ -750,6 +750,27 @@ func TestOtherAccountUnderSameAuthID(t *testing.T) {
 	}
 }
 
+// Attributes that the executor sends in place of the checked token or account
+// are refused; other custom headers are fine.
+func TestCredentialOverridesRefused(t *testing.T) {
+	for attr, want := range map[string]int{
+		"api_key": http.StatusForbidden, "header:authorization": http.StatusForbidden,
+		"header: ChatGPT-Account-ID ": http.StatusForbidden, "header:X-Other": http.StatusOK,
+	} {
+		t.Run(attr, func(t *testing.T) {
+			hs := newHarness(t)
+			auth := hs.up.auths[authA]
+			auth.Attributes = map[string]string{cliproxyauth.AttributeAuthKind: cliproxyauth.AuthKindOAuth, attr: "synthetic"}
+			if auth.AuthKind() != cliproxyauth.AuthKindOAuth {
+				t.Fatal("credential must count as OAuth for this test")
+			}
+			if w := hs.do(http.MethodPost, keyA, "", initBody); w.Code != want {
+				t.Fatalf("status = %d, want %d", w.Code, want)
+			}
+		})
+	}
+}
+
 func TestTokenRefreshKeepsSession(t *testing.T) {
 	hs := newHarness(t)
 	sid := hs.initialize(keyA)

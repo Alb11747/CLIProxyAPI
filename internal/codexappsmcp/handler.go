@@ -258,6 +258,18 @@ func (h *Handler) usableAuth(binding config.CodexAppsMCPBinding) (*cliproxyauth.
 // file name, email and other metadata can disagree with it. The signature is
 // not checked: the token comes from the proxy's own credential store.
 func holdsAccount(auth *cliproxyauth.Auth, accountUserID string) bool {
+	// The executor would send these in place of the token or account checked here.
+	if auth.Attributes["api_key"] != "" {
+		return false
+	}
+	for key := range auth.Attributes {
+		if name, custom := strings.CutPrefix(key, "header:"); custom {
+			name = strings.TrimSpace(name)
+			if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "Chatgpt-Account-Id") {
+				return false
+			}
+		}
+	}
 	token, _ := auth.Metadata["access_token"].(string)
 	parts := strings.Split(strings.TrimSpace(token), ".")
 	if len(parts) != 3 {
