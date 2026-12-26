@@ -279,10 +279,6 @@ func TestToolPolicy(t *testing.T) {
 	hs := newHarness(t)
 	sid := hs.initialize(keyA)
 
-	// tools/call before tools/list is refused: nothing verified yet.
-	if w := hs.do(http.MethodPost, keyA, sid, call("gmail_search")); rpcErrorCode(w.Body.String()) != -32602 {
-		t.Fatalf("call before list = %s", w.Body.String())
-	}
 	w := hs.listTools(keyA, sid)
 	if w.Code != 200 {
 		t.Fatalf("tools/list status = %d", w.Code)
@@ -599,5 +595,40 @@ func TestEmptyCursorReplacesAndListErrorKeepsTools(t *testing.T) {
 	hs.do(http.MethodPost, keyA, sid, `{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{"cursor":""}}`)
 	if w := hs.do(http.MethodPost, keyA, sid, call("drive_read")); rpcErrorCode(w.Body.String()) != -32602 {
 		t.Fatalf("stale tool survived first-page replace: %s", w.Body.String())
+	}
+}
+
+func TestCallRecovery(t *testing.T) {
+	hs := newHarness(t)
+	sid := hs.initialize(keyA)
+	for range 2 {
+		if w := hs.do(http.MethodPost, keyA, sid, call("gmail_search")); w.Code != 200 || !ojson.Get(w.Body.String(), "result").Exists() {
+			t.Fatal("cold call failed")
+		}
+		hs.do(http.MethodDelete, keyA, sid, "")
+		if w := hs.do(http.MethodPost, keyA, sid, call("gmail_search")); w.Code != 404 {
+			t.Fatal("ended session must reinitialize")
+		}
+		sid = hs.initialize(keyA)
+	}
+	if hs.up.count("tools/list") != 1 || hs.up.count("tools/call") != 2 {
+		t.Fatal("expected one shared listing")
+	}
+	hs.cfg.Bindings[0].AuthID = authB
+	hs.cfg.Bindings[1].AllowedTools = []string{"gmail_search"}
+	hs.up.reply = func(r recorded) *http.Response {
+		if ojson.Get(r.body, "method").String() == "tools/list" {
+			return jsonResponse(200, `{"jsonrpc":"2.0","id":`+ojson.Get(r.body, "id").Raw+`,"result":{"tools":[]}}`)
+		}
+		return defaultReply(r)
+	}
+	for _, key := range []string{keyA, keyB} {
+		sid = hs.initialize(key)
+		if w := hs.do(http.MethodPost, key, sid, call("gmail_search")); rpcErrorCode(w.Body.String()) != -32602 {
+			t.Fatal("unverified call accepted")
+		}
+	}
+	if hs.up.count("tools/list") != 3 || hs.up.count("tools/call") != 2 {
+		t.Fatal("listing crossed caller or account")
 	}
 }

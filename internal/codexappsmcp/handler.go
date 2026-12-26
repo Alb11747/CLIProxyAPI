@@ -15,7 +15,7 @@
 //   - Only initialize, ping, tools/list, tools/call and two notifications are
 //     forwarded, re-encoded from strictly parsed input. Client capabilities
 //     are cleared so the server cannot ask the client for anything.
-//   - A tool is usable only if the binding lists it and the session's own
+//   - A tool is usable only if the binding lists it and the caller and account's
 //     tools/list showed it with readOnlyHint=true. Write tools are not
 //     supported because there is no approval channel through the proxy.
 //   - Upstream URL and headers are fixed, redirects are never followed, and
@@ -99,10 +99,9 @@ type session struct {
 	upstreamID string
 	lastUsed   time.Time
 	created    time.Time
-	// readOnly holds tool names this session's own filtered tools/list
-	// returned as allowed and read-only.
-	readOnly map[string]struct{}
 }
+
+type toolOwner struct{ callerHash, authID string }
 
 // Handler serves the gateway route.
 type Handler struct {
@@ -113,6 +112,7 @@ type Handler struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session
+	verified map[toolOwner]map[string]struct{}
 }
 
 // New returns a Handler. cfg is read on every request so hot reloads apply.
@@ -123,6 +123,7 @@ func New(cfg func() config.CodexAppsMCPConfig, upstream Upstream) *Handler {
 		now:         time.Now,
 		upstreamURL: UpstreamURL,
 		sessions:    make(map[string]*session),
+		verified:    make(map[toolOwner]map[string]struct{}),
 	}
 }
 
@@ -268,13 +269,6 @@ func (h *Handler) handlePost(c *gin.Context, callerHash string, binding config.C
 		return
 	}
 
-	if msg.method == "tools/call" {
-		name := msg.params.Get("name").String()
-		if !h.toolPermitted(sessionID, binding, name) {
-			writeRPCError(c, http.StatusOK, msg.id, -32602, "tool not permitted through this gateway")
-			return
-		}
-	}
 	forward, err := msg.reencode()
 	if err != nil {
 		writeRPCError(c, http.StatusBadRequest, msg.id, -32602, err.Error())
@@ -287,6 +281,21 @@ func (h *Handler) handlePost(c *gin.Context, callerHash string, binding config.C
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), upstreamTimeout)
 	defer cancel()
+	owner := toolOwner{callerHash, binding.AuthID}
+	if msg.method == "tools/call" {
+		name := msg.params.Get("name").String()
+		listed, permitted := h.toolPermitted(owner, name)
+		if !listed && contains(binding.AllowedTools, name) {
+			if !h.discover(c, ctx, auth, sess, sessionID, binding.AllowedTools) {
+				return
+			}
+			_, permitted = h.toolPermitted(owner, name)
+		}
+		if !permitted || !contains(binding.AllowedTools, name) {
+			writeRPCError(c, http.StatusOK, msg.id, -32602, "tool not permitted through this gateway")
+			return
+		}
+	}
 	resp, err := h.send(ctx, auth, http.MethodPost, forward, upstreamSessionID, c.GetHeader(protocolHeader))
 	if err != nil {
 		log.WithField("auth_id", binding.AuthID).WithError(err).Warn("codex apps mcp: upstream request failed")
@@ -331,7 +340,7 @@ func (h *Handler) handlePost(c *gin.Context, callerHash string, binding config.C
 		var readOnly []string
 		out, readOnly, err = filterToolsList(raw, binding.AllowedTools)
 		if err == nil && ojson.ParseBytes(raw).Get("result").Exists() {
-			h.recordTools(sessionID, readOnly, msg.params.Get("cursor").String() != "")
+			h.recordTools(owner, readOnly, msg.params.Get("cursor").String() != "")
 		}
 	default:
 		out, err = rebuildResponse(raw)
@@ -514,42 +523,52 @@ func (h *Handler) createSession(callerHash, authID, upstreamID string) (string, 
 		upstreamID: strings.TrimSpace(upstreamID),
 		lastUsed:   now,
 		created:    now,
-		readOnly:   map[string]struct{}{},
 	}
 	return id, nil
 }
 
-// recordTools replaces the session's verified tool set for a first page and
-// merges later pages.
-func (h *Handler) recordTools(sessionID string, readOnly []string, merge bool) {
+// Discover once on a cold cache using the same upstream session and filters
+// as an explicit list. A failed lookup never authorizes the pending call.
+func (h *Handler) discover(c *gin.Context, ctx context.Context, auth *cliproxyauth.Auth, sess *session, sessionID string, allowed []string) bool {
+	const list = `{"jsonrpc":"2.0","id":"gateway-list","method":"tools/list"}`
+	resp, err := h.send(ctx, auth, http.MethodPost, []byte(list), sess.upstreamID, c.GetHeader(protocolHeader))
+	if err != nil {
+		writeHTTPError(c, http.StatusBadGateway, "tool discovery failed")
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if !h.upstreamStatusOK(c, resp, sessionID, false) {
+		return false
+	}
+	raw, err := readResponseMessage(resp, `"gateway-list"`)
+	if err == nil && ojson.ParseBytes(raw).Get("result").Exists() {
+		if _, names, errFilter := filterToolsList(raw, allowed); errFilter == nil {
+			h.recordTools(toolOwner{sess.callerHash, sess.authID}, names, false)
+			return true
+		}
+	}
+	writeHTTPError(c, http.StatusBadGateway, "tool discovery failed")
+	return false
+}
+
+// Replace on the first page, merge subsequent pages across sessions.
+func (h *Handler) recordTools(owner toolOwner, readOnly []string, merge bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	sess := h.sessions[sessionID]
-	if sess == nil {
-		return
-	}
-	if !merge {
-		sess.readOnly = map[string]struct{}{}
+	if !merge || h.verified[owner] == nil {
+		h.verified[owner] = map[string]struct{}{}
 	}
 	for _, name := range readOnly {
-		sess.readOnly[name] = struct{}{}
+		h.verified[owner][name] = struct{}{}
 	}
 }
 
-// toolPermitted requires both the live binding and this session's verified
-// read-only listing.
-func (h *Handler) toolPermitted(sessionID string, binding config.CodexAppsMCPBinding, name string) bool {
-	if name == "" || !contains(binding.AllowedTools, name) {
-		return false
-	}
+func (h *Handler) toolPermitted(owner toolOwner, name string) (listed, permitted bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	sess := h.sessions[sessionID]
-	if sess == nil {
-		return false
-	}
-	_, ok := sess.readOnly[name]
-	return ok
+	tools, listed := h.verified[owner]
+	_, permitted = tools[name]
+	return listed, permitted
 }
 
 func contains(list []string, name string) bool {
