@@ -658,3 +658,30 @@ func TestSharedCallerLRU(t *testing.T) {
 		t.Fatal("wrong session evicted")
 	}
 }
+
+type revokeReader struct {
+	io.Reader
+	revoke func()
+}
+
+func (r revokeReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err == io.EOF {
+		r.revoke()
+	}
+	return n, err
+}
+
+func TestRevocationDuringUpload(t *testing.T) {
+	hs := newHarness(t)
+	sid := hs.initialize(keyA)
+	hs.listTools(keyA, sid)
+	req := httptest.NewRequest(http.MethodPost, "/backend-api/codex/apps/mcp", revokeReader{strings.NewReader(call("gmail_search")), func() { hs.cfg.Bindings[0].AllowedTools = nil }})
+	req.Header.Set("X-Test-Key", keyA)
+	req.Header.Set(sessionHeader, sid)
+	w := httptest.NewRecorder()
+	hs.engine.ServeHTTP(w, req)
+	if rpcErrorCode(w.Body.String()) != -32602 || hs.up.count("tools/call") != 0 {
+		t.Fatal("revocation missed during upload")
+	}
+}

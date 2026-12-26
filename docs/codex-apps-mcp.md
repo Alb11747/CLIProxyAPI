@@ -16,7 +16,7 @@ oauth:
             allowed-tools: ["<exact upstream tool name>"]
 ```
 
-Compute a hash without echoing the key, for example `printf %s "$KEY" | sha256sum`. Configuration is hot-reloaded and checked on every request.
+Compute a hash without echoing the key, for example `printf %s "$KEY" | sha256sum`. Configuration is hot-reloaded and checked on every request. Tool calls recheck the binding after upload and any discovery, immediately before forwarding.
 
 ## Client setup
 

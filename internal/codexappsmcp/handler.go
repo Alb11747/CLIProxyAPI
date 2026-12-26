@@ -300,7 +300,15 @@ func (h *Handler) handlePost(c *gin.Context, callerHash string, binding config.C
 			}
 			_, permitted = h.toolPermitted(owner, name)
 		}
-		if !permitted || !contains(binding.AllowedTools, name) {
+		// Reading the body or discovering tools may span a config reload.
+		cfg := h.config()
+		current, bound := findBinding(cfg, callerHash)
+		if !cfg.Enabled || !bound || current.AuthID != binding.AuthID {
+			h.dropSession(sessionID)
+			writeHTTPError(c, http.StatusForbidden, "Codex Apps binding unavailable")
+			return
+		}
+		if !permitted || !contains(current.AllowedTools, name) {
 			writeRPCError(c, http.StatusOK, msg.id, -32602, "tool not permitted through this gateway")
 			return
 		}
