@@ -4192,7 +4192,7 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 	}
 
 	if auth.Provider == "claude" && (target.RegistrationEpoch != auth.RegistrationEpoch || target.lastReplacement != auth.lastReplacement || target.Disabled || target.Status == StatusDisabled) {
-		return nil, wrapRequestStopError(errVerifyCredentialSuperseded)
+		return nil, claudeSupersededError()
 	}
 	// The backing record may have changed since selection; verify the actual
 	// snapshot before allowing preparation to perform network I/O.
