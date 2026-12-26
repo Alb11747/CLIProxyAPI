@@ -433,7 +433,7 @@ func (h *Handler) upstreamStatusOK(c *gin.Context, resp *http.Response, sessionI
 		if sessionID != "" {
 			h.dropSession(sessionID)
 		}
-		writeHTTPError(c, status, "upstream rejected the Codex credential")
+		writeHTTPError(c, http.StatusBadGateway, "upstream rejected the Codex sign-in")
 		return false
 	case status == http.StatusNotFound && !initialize:
 		h.dropSession(sessionID)

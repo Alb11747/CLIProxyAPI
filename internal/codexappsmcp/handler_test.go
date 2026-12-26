@@ -457,10 +457,17 @@ func TestUpstreamStatusHandling(t *testing.T) {
 	if w := hs.listTools(keyA, sid); w.Code != http.StatusNotFound {
 		t.Fatalf("session after upstream 404 status = %d, want 404", w.Code)
 	}
-	sid = hs.initialize(keyA)
-	hs.up.reply = func(recorded) *http.Response { return jsonResponse(http.StatusUnauthorized, `{"detail":"secret-ish"}`) }
-	if w := hs.listTools(keyA, sid); w.Code != http.StatusUnauthorized || strings.Contains(w.Body.String(), "secret-ish") {
-		t.Fatalf("upstream 401 status=%d body=%s", w.Code, w.Body.String())
+	for _, status := range []int{401, 403} {
+		hs.up.reply = defaultReply
+		sid = hs.initialize(keyA)
+		hs.up.reply = func(recorded) *http.Response { return jsonResponse(status, `{"detail":"secret-ish"}`) }
+		w := hs.listTools(keyA, sid)
+		if w.Code != 502 || !strings.Contains(w.Body.String(), "Codex sign-in") || strings.Contains(w.Body.String(), "secret-ish") {
+			t.Fatalf("incorrect mapping for %d", status)
+		}
+		if hs.listTools(keyA, sid).Code != 404 {
+			t.Fatal("session survived upstream rejection")
+		}
 	}
 }
 
