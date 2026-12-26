@@ -632,3 +632,22 @@ func TestCallRecovery(t *testing.T) {
 		t.Fatal("listing crossed caller or account")
 	}
 }
+
+func TestSharedCallerLRU(t *testing.T) {
+	hs := newHarness(t)
+	first := hs.initialize(keyA)
+	hs.now = hs.now.Add(time.Second)
+	second := hs.initialize(keyA)
+	for range 62 {
+		hs.now = hs.now.Add(time.Second)
+		hs.initialize(keyA)
+	}
+	hs.now = hs.now.Add(time.Second)
+	if hs.listTools(keyA, first).Code != 200 {
+		t.Fatal("evicted before 64 sessions")
+	}
+	hs.initialize(keyA)
+	if hs.listTools(keyA, second).Code != 404 || hs.listTools(keyA, first).Code != 200 {
+		t.Fatal("wrong session evicted")
+	}
+}

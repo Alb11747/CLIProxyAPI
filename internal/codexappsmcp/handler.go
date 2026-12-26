@@ -52,7 +52,7 @@ const (
 
 	maxRequestBytes      = 1 << 20
 	maxResponseBytes     = 8 << 20
-	maxSessionsPerCaller = 8
+	maxSessionsPerCaller = 64
 	sessionIdleTTL       = 30 * time.Minute
 	// upstreamTimeout bounds one upstream exchange, including reading an SSE
 	// body that never ends. Tool calls can be slow, so it is generous.
@@ -98,7 +98,6 @@ type session struct {
 	authID     string
 	upstreamID string
 	lastUsed   time.Time
-	created    time.Time
 }
 
 type toolOwner struct{ callerHash, authID string }
@@ -510,7 +509,7 @@ func (h *Handler) createSession(callerHash, authID, upstreamID string) (string, 
 	for len(owned) >= maxSessionsPerCaller {
 		oldest := 0
 		for i := range owned {
-			if h.sessions[owned[i]].created.Before(h.sessions[owned[oldest]].created) {
+			if h.sessions[owned[i]].lastUsed.Before(h.sessions[owned[oldest]].lastUsed) {
 				oldest = i
 			}
 		}
@@ -522,7 +521,6 @@ func (h *Handler) createSession(callerHash, authID, upstreamID string) (string, 
 		authID:     authID,
 		upstreamID: strings.TrimSpace(upstreamID),
 		lastUsed:   now,
-		created:    now,
 	}
 	return id, nil
 }
