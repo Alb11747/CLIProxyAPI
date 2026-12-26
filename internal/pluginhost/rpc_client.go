@@ -202,6 +202,9 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 	if resp.Capabilities.SchedulerContinuity {
 		plugin.Capabilities.SchedulerContinuity = adapter
 	}
+	if resp.Capabilities.UsageReadingObserver {
+		plugin.Capabilities.UsageReadingObserver = adapter
+	}
 	if resp.Capabilities.SchedulerRefusal {
 		plugin.Capabilities.SchedulerRefusal = adapter
 	}

@@ -110,6 +110,7 @@ type pluginLoadResult struct {
 }
 
 type Host struct {
+	readings                           readingQueue
 	applyMu                            chan struct{}
 	mu                                 sync.Mutex
 	loader                             pluginLoader
@@ -1792,6 +1793,7 @@ func validPlugin(plugin pluginapi.Plugin) bool {
 		caps.FrontendAuthProvider != nil ||
 		caps.Scheduler != nil ||
 		caps.SchedulerContinuity != nil ||
+		caps.UsageReadingObserver != nil ||
 		caps.SchedulerRefusal != nil ||
 		caps.SessionBindingAdvisor != nil ||
 		caps.SessionBindingRestorer != nil ||
