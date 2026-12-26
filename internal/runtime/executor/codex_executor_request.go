@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexappsmcp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexfunding"
 	"io"
 	"math"
@@ -168,7 +169,7 @@ func (e *CodexExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth
 	ctx = e.withCodexExtraUserAgents(ctx)
 	// Raw authenticated HTTP does not carry a scheduler verdict. Strict
 	// inference must go through the guarded Codex executor.
-	if codexfunding.Required() && req.Method != http.MethodGet && req.Method != http.MethodHead {
+	if codexfunding.Required() && req.Method != http.MethodGet && req.Method != http.MethodHead && !codexappsmcp.IsGatewayRequest(ctx, req) {
 		return nil, codexfunding.ErrDenied
 	}
 	httpReq := req.WithContext(ctx)

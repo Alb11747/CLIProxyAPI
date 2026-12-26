@@ -89,8 +89,18 @@ func (m ManagerUpstream) Do(ctx context.Context, auth *cliproxyauth.Auth, req *h
 	if manager == nil {
 		return nil, errors.New("auth manager unavailable")
 	}
-	ctx = cliproxyexecutor.WithRedirectsDisabled(ctx)
+	ctx = context.WithValue(cliproxyexecutor.WithRedirectsDisabled(ctx), gatewayRequest{}, req)
 	return manager.HttpRequest(ctx, auth, req.WithContext(ctx))
+}
+
+type gatewayRequest struct{}
+
+// IsGatewayRequest identifies only the fixed, non-inference transport above.
+func IsGatewayRequest(ctx context.Context, req *http.Request) bool {
+	original, _ := ctx.Value(gatewayRequest{}).(*http.Request)
+	return original != nil && original.URL == req.URL && req.URL != nil && req.URL.String() == UpstreamURL &&
+		req.Host == "chatgpt.com" && (req.Method == http.MethodPost || req.Method == http.MethodDelete) &&
+		cliproxyexecutor.RedirectsDisabled(ctx)
 }
 
 type session struct {
