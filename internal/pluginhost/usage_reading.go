@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -70,5 +71,7 @@ func (h *Host) deliverReading(r pluginapi.UsageReading) (ok bool) {
 	if reloading, _, _ := h.schedulerReloadSnapshot(record.id); reloading {
 		return false
 	}
-	return record.plugin.Capabilities.UsageReadingObserver.ObserveUsageReading(context.Background(), r) == nil
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return record.plugin.Capabilities.UsageReadingObserver.ObserveUsageReading(ctx, r) == nil
 }

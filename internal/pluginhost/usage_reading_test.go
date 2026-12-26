@@ -1,6 +1,7 @@
 package pluginhost
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -49,5 +50,42 @@ func TestReadingQueueDoesNotBlock(t *testing.T) {
 	}
 	if refusalHost(nil).deliverReading(pluginapi.UsageReading{}) || New().deliverReading(pluginapi.UsageReading{}) {
 		t.Fatal("missing capability accepted a reading")
+	}
+}
+
+type hangingReadingClient struct {
+	release, delivered chan struct{}
+}
+
+func (c *hangingReadingClient) Shutdown() {}
+func (c *hangingReadingClient) Call(ctx context.Context, _ string, request []byte) ([]byte, error) {
+	if bytes.Contains(request, []byte("first")) {
+		// Model a native call that ignores cancellation. The existing client
+		// guard must let the delivery worker move on without waiting for it.
+		<-c.release
+	} else {
+		close(c.delivered)
+	}
+	return []byte(`{"ok":true,"result":{}}`), nil
+}
+
+func TestReadingQueueContinuesAfterTimeout(t *testing.T) {
+	inner := &hangingReadingClient{make(chan struct{}), make(chan struct{})}
+	defer close(inner.release)
+	plugin := validTestPlugin("readings")
+	plugin.Capabilities.Scheduler = schedulerFunc(func(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, error) {
+		return pluginapi.SchedulerPickResponse{}, nil
+	})
+	plugin.Capabilities.UsageReadingObserver = &rpcPluginAdapter{client: newGuardedPluginClient(inner)}
+	host := newHostWithRecords(capabilityRecord{id: "readings", meta: plugin.Metadata, plugin: plugin})
+	host.SubmitUsageReading(pluginapi.UsageReading{AuthID: "first"})
+	host.SubmitUsageReading(pluginapi.UsageReading{AuthID: "second"})
+	select {
+	case <-inner.delivered:
+		if host.readings.dropped.Load() != 1 {
+			t.Fatal("timed out reading not counted")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("worker blocked on first delivery")
 	}
 }
