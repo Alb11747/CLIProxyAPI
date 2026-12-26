@@ -685,3 +685,21 @@ func TestRevocationDuringUpload(t *testing.T) {
 		t.Fatal("revocation missed during upload")
 	}
 }
+
+func TestListingMaximumAge(t *testing.T) {
+	hs := newHarness(t)
+	sid := hs.initialize(keyA)
+	hs.listTools(keyA, sid)
+	hs.now = hs.now.Add(29 * time.Minute)
+	hs.do(http.MethodPost, keyA, sid, call("gmail_search"))
+	hs.up.reply = func(r recorded) *http.Response {
+		if ojson.Get(r.body, "method").String() == "tools/list" {
+			return jsonResponse(200, `{"jsonrpc":"2.0","id":`+ojson.Get(r.body, "id").Raw+`,"result":{"tools":[{"name":"gmail_search","annotations":{"readOnlyHint":false}}]}}`)
+		}
+		return defaultReply(r)
+	}
+	hs.now = hs.now.Add(time.Minute)
+	if w := hs.do(http.MethodPost, keyA, sid, call("gmail_search")); rpcErrorCode(w.Body.String()) != -32602 || hs.up.count("tools/list") != 2 || hs.up.count("tools/call") != 1 {
+		t.Fatal("stale read permission survived")
+	}
+}

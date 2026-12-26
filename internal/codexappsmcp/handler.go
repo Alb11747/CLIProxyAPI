@@ -54,6 +54,7 @@ const (
 	maxResponseBytes     = 8 << 20
 	maxSessionsPerCaller = 64
 	sessionIdleTTL       = 30 * time.Minute
+	listingTTL           = 30 * time.Minute
 	// upstreamTimeout bounds one upstream exchange, including reading an SSE
 	// body that never ends. Tool calls can be slow, so it is generous.
 	upstreamTimeout = 2 * time.Minute
@@ -110,6 +111,11 @@ type session struct {
 	lastUsed   time.Time
 }
 
+type listing struct {
+	verifiedAt time.Time
+	tools      map[string]struct{}
+}
+
 type toolOwner struct{ callerHash, authID string }
 
 // Handler serves the gateway route.
@@ -121,7 +127,7 @@ type Handler struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session
-	verified map[toolOwner]map[string]struct{}
+	verified map[toolOwner]listing
 }
 
 // New returns a Handler. cfg is read on every request so hot reloads apply.
@@ -132,7 +138,7 @@ func New(cfg func() config.CodexAppsMCPConfig, upstream Upstream) *Handler {
 		now:         time.Now,
 		upstreamURL: UpstreamURL,
 		sessions:    make(map[string]*session),
-		verified:    make(map[toolOwner]map[string]struct{}),
+		verified:    make(map[toolOwner]listing),
 	}
 }
 
@@ -501,6 +507,11 @@ func (h *Handler) dropSession(id string) {
 
 func (h *Handler) sweepLocked() {
 	now := h.now()
+	for owner, list := range h.verified {
+		if now.Sub(list.verifiedAt) >= listingTTL {
+			delete(h.verified, owner)
+		}
+	}
 	for id, sess := range h.sessions {
 		if now.Sub(sess.lastUsed) > sessionIdleTTL {
 			delete(h.sessions, id)
@@ -571,19 +582,25 @@ func (h *Handler) discover(c *gin.Context, ctx context.Context, auth *cliproxyau
 func (h *Handler) recordTools(owner toolOwner, readOnly []string, merge bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !merge || h.verified[owner] == nil {
-		h.verified[owner] = map[string]struct{}{}
+	list := h.verified[owner]
+	// Later pages must not extend the lifetime of earlier permissions.
+	if !merge || list.tools == nil || h.now().Sub(list.verifiedAt) >= listingTTL {
+		list = listing{h.now(), map[string]struct{}{}}
+		h.verified[owner] = list
 	}
 	for _, name := range readOnly {
-		h.verified[owner][name] = struct{}{}
+		list.tools[name] = struct{}{}
 	}
 }
 
 func (h *Handler) toolPermitted(owner toolOwner, name string) (listed, permitted bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	tools, listed := h.verified[owner]
-	_, permitted = tools[name]
+	list, listed := h.verified[owner]
+	if !listed || h.now().Sub(list.verifiedAt) >= listingTTL {
+		return false, false
+	}
+	_, permitted = list.tools[name]
 	return listed, permitted
 }
 
