@@ -22,6 +22,8 @@ type executionAuthRefreshContextKey struct{}
 
 type executionAuthRefreshMeta struct {
 	manager   *Manager
+	strict    bool
+	rotated   func(*Auth)
 	ephemeral bool
 }
 
@@ -404,9 +406,36 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 	}
 	ctx = context.WithValue(ctx, executionAuthRefreshMetaContextKey{}, executionAuthRefreshMeta{
 		manager:   m,
+		strict:    opts.expectedVersion != nil,
+		rotated:   opts.onAuthUpdated,
 		ephemeral: opts.ephemeral,
 	})
 	return context.WithValue(ctx, executionAuthRefreshContextKey{}, executionAuthRefreshHandler(handler))
+}
+
+// ClaudeDispatchAuth checks the selected sign-in again after scheduling and
+// request construction. Only a refresh may advance its credential version.
+func ClaudeDispatchAuth(ctx context.Context, selected *Auth) (*Auth, error) {
+	if ctx == nil || selected == nil || selected.Provider != "claude" || selected.RegistrationEpoch == 0 || selected.Attributes["api_key"] != "" {
+		return selected, nil
+	}
+	meta, _ := ctx.Value(executionAuthRefreshMetaContextKey{}).(executionAuthRefreshMeta)
+	if meta.manager == nil || meta.ephemeral {
+		return selected, nil
+	}
+	current, _ := meta.manager.GetByID(selected.ID)
+	if current == nil || current.Disabled || current.Status == StatusDisabled || current.Provider != selected.Provider ||
+		current.RegistrationEpoch != selected.RegistrationEpoch || current.lastReplacement != selected.lastReplacement {
+		return nil, wrapRequestStopError(errVerifyCredentialSuperseded)
+	}
+	if current.CredentialVersion == selected.CredentialVersion {
+		return selected, nil
+	}
+	if meta.strict || meta.rotated == nil || authAccessToken(current) == "" {
+		return nil, wrapRequestStopError(errVerifyCredentialSuperseded)
+	}
+	meta.rotated(current)
+	return current, nil
 }
 
 func preparedAuthMatchesBase(base, updated *Auth) bool {

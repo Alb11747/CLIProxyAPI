@@ -631,6 +631,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		existingVersion = 1
 	}
 	credChanged := CredentialsChanged(existing, auth)
+	auth.lastReplacement = existing.lastReplacement
+	if credChanged && mode != updateModeRefresh {
+		auth.lastReplacement = existingVersion + 1
+	}
 	if credChanged {
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion) + 1
 	} else {
