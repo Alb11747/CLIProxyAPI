@@ -232,7 +232,9 @@ func TestCodexCapacityWaitDoesNotDispatchFallbackAfterBudget(t *testing.T) {
 	}
 }
 
-func TestCatalogKeepsOnlyConfirmedCodexCapacitySuspension(t *testing.T) {
+// Codex keeps its catalog through any temporary failure, because it falls back to
+// degraded metadata for a missing model. Other providers need a confirmed overload.
+func TestCatalogKeepsTemporaryCodexSuspension(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	now := time.Now()
 	for _, tc := range []struct {
@@ -241,7 +243,7 @@ func TestCatalogKeepsOnlyConfirmedCodexCapacitySuspension(t *testing.T) {
 		want     string
 	}{
 		{"codex", `{"error":{"code":"server_is_overloaded"}}`, registry.SuspendReasonCodexCapacity},
-		{"codex", "upstream network unavailable", "transient_error"},
+		{"codex", "upstream network unavailable", registry.SuspendReasonCodexCapacity},
 		{"claude", `{"error":{"code":"server_is_overloaded"}}`, "transient_error"},
 	} {
 		auth := &Auth{Provider: tc.provider, ModelStates: map[string]*ModelState{
