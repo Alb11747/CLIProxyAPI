@@ -632,7 +632,7 @@ func RefreshModelCatalogsWithPolicyAndProxy(ctx context.Context, fallbackSources
 	}()
 	go func() {
 		defer wg.Done()
-		claudeStatus, errClaude = claudeProfileUpdater.refreshOnDemand(ctx, effectiveFallback.ClaudeProfile, nil)
+		claudeStatus, errClaude = claudeProfileUpdater.refreshOnDemandWithProxy(ctx, effectiveFallback.ClaudeProfile, proxyURL, nil)
 	}()
 	wg.Wait()
 
