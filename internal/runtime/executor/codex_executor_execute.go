@@ -423,7 +423,11 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 		var param any
 		out := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, originalPayload, body, completedData, &param)
 		if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
-			return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
+			// Retrying a local translation failure would regenerate an already completed answer.
+			return cliproxyexecutor.Response{}, statusErr{
+				code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage,
+				requestStop: eventType == "response.completed",
+			}
 		}
 		detail, hasDetail := helps.ParseCodexUsageWithOutputItems(completedData, outputItemsByIndex, outputItemsFallback)
 		if responseFormat == sdktranslator.FormatOpenAIResponse {
