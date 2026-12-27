@@ -1724,7 +1724,8 @@ func isQuotaSuspension(reason string) bool {
 }
 
 // SuspendReasonCodexCapacity hides a credential from scheduling while retaining
-// its configured model in client catalogs.
+// its configured model in client catalogs. It covers confirmed overloads and other
+// temporary upstream failures.
 const SuspendReasonCodexCapacity = "codex_model_capacity"
 
 // SuspendReasonClaudeCapacity retains native overloads in model catalogs.
