@@ -143,6 +143,8 @@ const (
 	// It is announced by capabilities.scheduler_refusal, needs no schema version and exists only in the
 	// JSON transport.
 	MethodSchedulerRefusal = "scheduler.refusal"
+	// MethodUsageReadingObserve is opt-in and does not change the registration schema.
+	MethodUsageReadingObserve = "usage_reading.observe"
 	// MethodSessionBindingOutcome delivers the terminal native session-binding outcome for an advisor recommendation.
 	MethodSessionBindingOutcome = "session_binding.outcome"
 	// MethodSessionBindingRestoreLookup asks an opted-in plugin for a pre-restart explicit binding suggestion.

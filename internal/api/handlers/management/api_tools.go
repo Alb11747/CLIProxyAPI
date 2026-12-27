@@ -40,10 +40,14 @@ type apiCallRequest struct {
 	ProxyURL        string            `json:"proxy_url"`
 	Header          map[string]string `json:"header"`
 	Data            string            `json:"data"`
+	MaxAge          *int64            `json:"max_age_ms"`
+	TakenAfter      *time.Time        `json:"taken_after"`
 	RefreshUsage    bool              `json:"refresh_usage"`
 }
 
 type apiCallResponse struct {
+	TakenAt    *time.Time          `json:"taken_at,omitempty"`
+	FromPool   *bool               `json:"from_pool,omitempty"`
 	StatusCode int                 `json:"status_code"`
 	Header     map[string][]string `json:"header"`
 	Body       string              `json:"body"`
@@ -226,13 +230,28 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	refreshUsage := c.GetBool(ConfigV8ContextKey) && body.RefreshUsage && subscriptionToken && hostOverride == "" &&
 		req.Header.Get("Authorization") == "Bearer "+token && auth != nil && isUsageCheck(method, urlStr, body.Data)
-	cacheable := auth != nil && !refreshUsage && isUsageCheck(method, urlStr, body.Data)
+	lookup := body.MaxAge != nil || body.TakenAfter != nil
+	if body.MaxAge != nil && *body.MaxAge < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid max_age_ms"})
+		return
+	}
+	key, eligible := usageIdentity(req, auth, subscriptionToken, token)
+	cacheable := !lookup && auth != nil && !refreshUsage && isUsageCheck(method, urlStr, body.Data)
 	if cacheable {
 		// A disconnected caller must not cancel the upstream read shared with
 		// other clients. The management client's timeout still bounds the load.
 		req = req.Clone(context.WithoutCancel(req.Context()))
 	}
 	load := func() (apiCallResponse, error) {
+		var slot *usageSlot
+		if eligible {
+			var hit apiCallResponse
+			slot, hit = h.readings.begin(key, body, lookup && !refreshUsage, h.usageChecks.now())
+			if hit.FromPool != nil {
+				return hit, nil
+			}
+		}
+		started := h.usageChecks.now().UTC()
 		resp, errDo := httpClient.Do(req)
 		if errDo != nil {
 			log.WithError(errDo).Debug("management APICall request failed")
@@ -246,6 +265,10 @@ func (h *Handler) APICall(c *gin.Context) {
 		respBody, errReadAll := io.ReadAll(resp.Body)
 		if errReadAll != nil {
 			return apiCallResponse{}, errors.New("failed to read response")
+		}
+		share := eligible && resp.StatusCode == http.StatusOK && resp.Request != nil && resp.Request.Response == nil && resp.Request.URL.String() == urlStr
+		if share {
+			h.submitReading(key, started, h.usageChecks.now().UTC(), respBody)
 		}
 		if resp.StatusCode == http.StatusOK && isClaudeUsageRequest(req, auth) {
 			normalized, errNormalize := constrainClaudeSessionUsage(string(respBody))
@@ -264,7 +287,15 @@ func (h *Handler) APICall(c *gin.Context) {
 				log.WithError(errRecover).Warn("could not persist recovered subscription cooldown")
 			}
 		}
-		return apiCallResponse{StatusCode: resp.StatusCode, Header: resp.Header, Body: string(respBody)}, nil
+		out := apiCallResponse{StatusCode: resp.StatusCode, Header: resp.Header, Body: string(respBody)}
+		if share {
+			h.readings.save(key, slot, started, out)
+		}
+		if lookup {
+			out.TakenAt = &started
+			out.FromPool = new(bool)
+		}
+		return out, nil
 	}
 	var response apiCallResponse
 	var errCall error
@@ -279,6 +310,9 @@ func (h *Handler) APICall(c *gin.Context) {
 		response, errCall = h.usageChecks.get(c.Request.Context(), key, load)
 	} else {
 		response, errCall = load()
+	}
+	if auth != nil && method != http.MethodGet {
+		h.readings.invalidate(auth.ID)
 	}
 	if errCall != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": errCall.Error()})
