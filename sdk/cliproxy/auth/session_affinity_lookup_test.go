@@ -324,19 +324,19 @@ func TestManager_LookupSessionAffinity_PluginSchedulerState(t *testing.T) {
 		}
 	})
 
-	t.Run("unsupported when plugin scheduler reports HasScheduler true", func(t *testing.T) {
+	t.Run("historical binding when plugin scheduler reports HasScheduler true", func(t *testing.T) {
 		manager := setupManager(t, &statefulTestPluginScheduler{active: true})
 		found, status := manager.LookupSessionAffinity("anthropic", "claude-3-7-sonnet", "sess-plugin-state")
-		if status != "unsupported" || found != nil {
-			t.Fatalf("LookupSessionAffinity() = (%v, %q), want (nil, %q)", found, status, "unsupported")
+		if status != "bound" || found == nil || found.ID != authA.ID {
+			t.Fatalf("LookupSessionAffinity() = (%v, %q), want (%q, bound)", found, status, authA.ID)
 		}
 	})
 
-	t.Run("unsupported when plugin scheduler does not implement pluginSchedulerState", func(t *testing.T) {
+	t.Run("historical binding when plugin scheduler does not implement pluginSchedulerState", func(t *testing.T) {
 		manager := setupManager(t, &fakePluginScheduler{})
 		found, status := manager.LookupSessionAffinity("anthropic", "claude-3-7-sonnet", "sess-plugin-state")
-		if status != "unsupported" || found != nil {
-			t.Fatalf("LookupSessionAffinity() = (%v, %q), want (nil, %q)", found, status, "unsupported")
+		if status != "bound" || found == nil || found.ID != authA.ID {
+			t.Fatalf("LookupSessionAffinity() = (%v, %q), want (%q, bound)", found, status, authA.ID)
 		}
 	})
 }

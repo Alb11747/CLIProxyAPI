@@ -5,6 +5,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexfunding"
 	"net/http"
 	"strings"
 
@@ -145,6 +146,11 @@ func (e *CodexAutoExecutor) UpstreamDisconnectChan(sessionID string) <-chan erro
 }
 
 func codexShouldUseWebsockets(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) bool {
+	if codexfunding.Required() && auth != nil {
+		if credit, err := codexfunding.Check(ctx, auth.ID); err != nil || credit {
+			return false
+		}
+	}
 	if isCodexOpenAIImageRequest(opts) {
 		return false
 	}

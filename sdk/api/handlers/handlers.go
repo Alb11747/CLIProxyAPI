@@ -837,6 +837,9 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 		}()
 	}
 	newCtx = context.WithValue(newCtx, "gin", c)
+	if c != nil && c.Request != nil {
+		newCtx = withSubscriptionOutput(newCtx, c)
+	}
 	newCtx = coreusage.CaptureIdentity(newCtx)
 	if cfg := h.CurrentConfig(); cfg != nil {
 		newCtx = coreauth.WithCodexExtraUserAgents(newCtx, cfg.Client.Codex.ExtraUserAgents)
@@ -896,6 +899,16 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 // StartNonStreamingKeepAlive emits blank lines every 5 seconds while waiting for a non-streaming response.
 // It returns a stop function that must be called before writing the final response.
 func (h *BaseAPIHandler) StartNonStreamingKeepAlive(c *gin.Context, ctx context.Context) func() {
+	return h.startNonStreamingKeepAlive(c, ctx, nil)
+}
+
+// StartClaudeNonStreamingKeepAlive preserves the native status while local
+// Claude is waiting on upstream, with ordinary keepalives during long quota holds.
+func (h *BaseAPIHandler) StartClaudeNonStreamingKeepAlive(c *gin.Context, ctx context.Context) func() {
+	return h.startNonStreamingKeepAlive(c, ctx, func() bool { return coreauth.AllowClaudeCapacityKeepAlive(ctx) })
+}
+
+func (h *BaseAPIHandler) startNonStreamingKeepAlive(c *gin.Context, ctx context.Context, allow func() bool) func() {
 	if h == nil || c == nil {
 		return func() {}
 	}
@@ -926,6 +939,9 @@ func (h *BaseAPIHandler) StartNonStreamingKeepAlive(c *gin.Context, ctx context.
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if allow != nil && !allow() {
+					continue
+				}
 				_, _ = c.Writer.Write([]byte("\n"))
 				flusher.Flush()
 			}

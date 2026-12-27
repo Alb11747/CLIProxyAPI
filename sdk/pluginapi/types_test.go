@@ -429,6 +429,7 @@ func TestSchedulerPickResponseUnmarshalJSONCompatibility(t *testing.T) {
 		wantCode     string
 		wantReason   string
 		wantExclude  []string
+		wantStatus   int
 	}{
 		{
 			name:         "legacy pascal case auth id",
@@ -464,19 +465,21 @@ func TestSchedulerPickResponseUnmarshalJSONCompatibility(t *testing.T) {
 		},
 		{
 			name:        "snake case terminal rejection",
-			payload:     `{"handled":true,"reject":true,"reject_code":"quota_exceeded","reject_reason":"quota exhausted"}`,
+			payload:     `{"handled":true,"reject":true,"reject_code":"quota_exceeded","reject_reason":"quota exhausted","reject_http_status":429}`,
 			wantHandled: true,
 			wantReject:  true,
 			wantCode:    "quota_exceeded",
 			wantReason:  "quota exhausted",
+			wantStatus:  429,
 		},
 		{
 			name:        "pascal case terminal rejection",
-			payload:     `{"Handled":true,"Reject":true,"RejectCode":"policy_violation","RejectReason":"blocked by policy"}`,
+			payload:     `{"Handled":true,"Reject":true,"RejectCode":"policy_violation","RejectReason":"blocked by policy","RejectHTTPStatus":403}`,
 			wantHandled: true,
 			wantReject:  true,
 			wantCode:    "policy_violation",
 			wantReason:  "blocked by policy",
+			wantStatus:  403,
 		},
 		{
 			name:        "pascal case exclude candidates unhandled",
@@ -516,6 +519,9 @@ func TestSchedulerPickResponseUnmarshalJSONCompatibility(t *testing.T) {
 			}
 			if resp.RejectReason != tc.wantReason {
 				t.Fatalf("RejectReason = %q, want %q", resp.RejectReason, tc.wantReason)
+			}
+			if resp.RejectHTTPStatus != tc.wantStatus {
+				t.Fatalf("RejectHTTPStatus = %d, want %d", resp.RejectHTTPStatus, tc.wantStatus)
 			}
 			if !slices.Equal(resp.ExcludeCandidates, tc.wantExclude) {
 				t.Fatalf("ExcludeCandidates = %v, want %v", resp.ExcludeCandidates, tc.wantExclude)
@@ -1661,5 +1667,30 @@ func TestSessionBindingRestoreTypesJSONRoundTrip(t *testing.T) {
 	}
 	if len(gotRel.SessionKeys) != 1 || gotRel.SessionKeys[0] != "sbs1:def456" || len(gotRel.BindingKeys) != 1 || gotRel.BindingKeys[0] != "sbr1:abc123" || len(gotRel.ExcludeModels) != 1 || gotRel.ExcludeModels[0] != "claude-opus-4-1" || gotRel.AuthID != "auth-b" || gotRel.Sequence != 8 {
 		t.Fatalf("decoded rel = %+v, want %+v", gotRel, rel)
+	}
+}
+
+func TestClaudeRouterHoldWireBody(t *testing.T) {
+	const formatted = `{
+ "error": { "type": "quota_admission_limited", "message": "[router_hold=h1]" },
+ "router_hold": "h1", "waits": [ { "generation": 7 } ]
+}`
+	const compact = `{"error":{"type":"quota_admission_limited","message":"[router_hold=h1]"},"router_hold":"h1","waits":[{"generation":7}]}`
+	for _, tc := range []struct{ name, prefix, body, want string }{
+		{"snake case", `{"handled":true,"reject":true,"reject_code":"claude_router_hold","reject_http_status":503,"reject_body":`, formatted, formatted},
+		{"Go fields", `{"Handled":true,"Reject":true,"RejectCode":"claude_router_hold","RejectHTTPStatus":503,"RejectBody":`, formatted, formatted},
+		{"unmarked", `{"handled":true,"reject":true,"reject_code":"auth_unavailable","reject_http_status":503,"reject_body":`, formatted, compact},
+		{"implicit status", `{"handled":true,"reject":true,"reject_code":"claude_router_hold","reject_body":`, formatted, compact},
+		{"not object", `{"handled":true,"reject":true,"reject_code":"claude_router_hold","reject_http_status":503,"reject_body":`, `[1, 2]`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp SchedulerPickResponse
+			if err := json.Unmarshal([]byte(tc.prefix+tc.body+"}"), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if string(resp.RejectBody) != tc.want {
+				t.Fatalf("body %q, want %q", resp.RejectBody, tc.want)
+			}
+		})
 	}
 }

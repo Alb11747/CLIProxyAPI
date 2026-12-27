@@ -226,6 +226,11 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 	}
 	closeDownstream := websocketCloseFunc("downstream", downstream)
 	defer func() { _ = closeDownstream() }()
+	_, registered := h.websockets.Register(downstream, func(error) { _ = closeUpstream() })
+	if !registered {
+		return
+	}
+	defer h.websockets.Unregister(downstream)
 	if selection != nil {
 		if errBind := selection.Bind(closeDownstream); errBind != nil {
 			return

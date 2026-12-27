@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"fmt"
+	"maps"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -602,6 +603,7 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 	if sessionID == "" || sessionID == parentSessionID {
 		parentSessionID = ""
 	}
+
 	requestID := strings.TrimSpace(record.RequestID)
 	traceID := strings.TrimSpace(record.TraceID)
 	if traceID == "" {
@@ -628,6 +630,8 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 		apiKey = strings.TrimSpace(coreusage.APIKeyFromContext(ctx))
 	}
 	a.host.dispatchPluginUsageRecord(ctx, a.pluginID, pluginapi.UsageRecord{
+		ExecutionRequestID:   record.ExecutionRequestID,
+		Attempt:              record.Attempt,
 		RequestID:            requestID,
 		TraceID:              traceID,
 		SelectionID:          selectionID,
@@ -683,7 +687,9 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 			AudioOutputTokens:     coreusage.CloneInt64Ptr(record.Detail.AudioOutputTokens),
 			Measurements:          pluginapi.UsageMeasurementsPtr(pluginUsageMeasurementsFromCore(record.Detail.MeasurementSlice())),
 		},
-		ResponseHeaders: cloneHeader(record.ResponseHeaders),
+		ResponseHeaders:           cloneHeader(record.ResponseHeaders),
+		ResponseHeadersCapturedAt: record.ResponseHeadersCapturedAt,
+		ResponseHeaderCapturedAt:  maps.Clone(record.ResponseHeaderCapturedAt),
 	})
 }
 

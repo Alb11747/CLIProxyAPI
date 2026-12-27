@@ -24,12 +24,14 @@ import (
 )
 
 type responsesWebsocketForwardOptions struct {
+	drain                    <-chan struct{}
 	preserveCompletionOutput func() bool
 	duplexStream             func() bool
 	toolCacheTurn            *responsesWebsocketToolCacheTurn
 	suppressError            func(*interfaces.ErrorMessage) bool
 	onDownstreamCommit       func()
 	localInterrupt           *responsesLocalInterrupt
+	outputContext            context.Context
 	// websocketOwned reports whether this turn runs on an upstream
 	// websocket. While true, no interrupt may claim the local HTTP path.
 	websocketOwned func() bool
@@ -102,6 +104,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 		}()
 	}
 	localFrames := opts.localInterrupt.framesChan()
+	drain := opts.drain
 
 	// handleErr ends the turn on a terminal stream error (non-nil errMsg).
 	handleErr := func(errMsg *interfaces.ErrorMessage) ([]byte, string, []string, *interfaces.ErrorMessage, error) {
@@ -147,6 +150,12 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 
 	for {
 		select {
+		case <-drain:
+			if turnEnded {
+				cancel(nil)
+				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
+			}
+			drain = nil
 		case interruptPayload := <-localFrames:
 			if turnEnded {
 				// The frame was claimed before the terminal payload landed, so
@@ -367,7 +376,10 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					opts.localInterrupt.deactivate()
 				}
 				markDownstreamCommitted()
-				if errWrite := writeResponsesWebsocketPayload(writer, wsTimelineLog, payloads[i], time.Now()); errWrite != nil {
+				finish := coreauth.BeginSubscriptionOutput(opts.outputContext)
+				errWrite := writeResponsesWebsocketPayload(writer, wsTimelineLog, payloads[i], time.Now())
+				finish(errWrite == nil)
+				if errWrite != nil {
 					log.Warnf(
 						"responses websocket: downstream_out write failed id=%s event=%s error=%v",
 						sessionID,
@@ -376,6 +388,14 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					)
 					cancel(errWrite)
 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
+				}
+				if turnEnded {
+					select {
+					case <-opts.drain:
+						cancel(nil)
+						return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
+					default:
+					}
 				}
 			}
 			if sawCompletionEvent && (opts.duplexStream == nil || !opts.duplexStream()) && opts.canComplete != nil && opts.canComplete() {
@@ -446,8 +466,17 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 		return true
 	}
 	status := responsesWebsocketErrorStatus(errMsg)
-	if status == http.StatusTooManyRequests ||
-		isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) ||
+	// Only trusted host metadata can classify a 429 as pooled exhaustion.
+	if status == http.StatusTooManyRequests {
+		var pooled interface{ IsModelCooldown() bool }
+		if errors.As(errMsg.Error, &pooled) && pooled.IsModelCooldown() {
+			return true
+		}
+		// A provider may expose its terminal 429, but cannot impersonate the
+		// host pool cooldown with a forged model_cooldown code.
+		return errMsg.Error == nil || ojson.Get(errMsg.Error.Error(), "error.code").String() != "model_cooldown" || ojson.Get(errMsg.Error.Error(), "error.type").String() != "usage_limit_reached"
+	}
+	if isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) || coreauth.IsCodexCapacityDeferred(errMsg.Error) ||
 		isResponsesWebsocketOverloadError(errMsg) {
 		return true
 	}
@@ -661,6 +690,11 @@ func writeResponsesWebsocketTerminalError(
 
 	isOverload := isResponsesWebsocketOverloadError(errMsg)
 	if len(payload) == 0 {
+		if coreauth.IsCodexCapacityDeferred(errMsg.Error) {
+			capacityErr := *errMsg
+			capacityErr.Addon = coreauth.SafeResponseHeaders(errMsg.Error)
+			errMsg = &capacityErr
+		}
 		var errBuild error
 		payload, errBuild = buildResponsesWebsocketErrorPayload(errMsg)
 		if errBuild != nil {
@@ -973,6 +1007,7 @@ func websocketJSONPayloadsFromChunk(chunk []byte) [][]byte {
 }
 
 func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byte, error) {
+	errMsg = codexPooledCooldownMessage(errMsg)
 	status := http.StatusInternalServerError
 	errText := http.StatusText(status)
 	if errMsg != nil {

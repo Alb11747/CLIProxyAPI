@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"testing"
@@ -10,6 +11,60 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
+
+func TestServerDrainFinishesStreamAndRefusesNewConnections(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(&config.Config{Host: "127.0.0.1"}, nil, nil, "")
+	release := make(chan struct{})
+	s.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: first\n\n")
+		w.(http.Flusher).Flush()
+		<-release
+		_, _ = io.WriteString(w, "data: last\n\n")
+	})
+	served := make(chan struct{})
+	go func() { defer close(served); _ = s.server.Serve(ln) }()
+	resp, err := http.Get("http://" + ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	first := make([]byte, len("data: first\n\n"))
+	if _, err = io.ReadFull(resp.Body, first); err != nil {
+		t.Fatal(err)
+	}
+	drained := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() { drained <- s.Drain(ctx) }()
+	<-served
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err == nil {
+		_ = conn.Close()
+		t.Error("draining server accepted a connection")
+	}
+	select {
+	case err := <-drained:
+		t.Fatalf("drain returned before stream completed: %v", err)
+	default:
+	}
+	close(release)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "data: last\n\n" {
+		t.Fatalf("stream tail = %q", body)
+	}
+	if err := <-drained; err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestServerStop_ViolentShutdownImmediatelyClosesWithoutContextDeadlineError(t *testing.T) {
 	gin.SetMode(gin.TestMode)

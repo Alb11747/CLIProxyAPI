@@ -336,6 +336,9 @@ func binaryFields(value any, visit func(string, any)) bool {
 		visit("selection_id", &x.SelectionID)
 		visit("reason", &x.Reason)
 	case *pluginapi.SchedulerPickResponse:
+		visit("codex_funding", &x.CodexFunding)
+		visit("codex_window_id", &x.CodexWindowID)
+		visit("codex_credit_reservation", &x.CodexCreditReservation)
 		visit("AuthID", &x.AuthID)
 		visit("DelegateBuiltin", &x.DelegateBuiltin)
 		visit("Handled", &x.Handled)
@@ -346,6 +349,7 @@ func binaryFields(value any, visit func(string, any)) bool {
 		visit("RejectRetryAfterSeconds", &x.RejectRetryAfterSeconds)
 		visit("RejectBody", &x.RejectBody)
 		visit("ExcludeCandidates", &x.ExcludeCandidates)
+		visit("subscription_failover", &x.SubscriptionFailover)
 	case *pluginapi.SessionBindingOutcomeEvent:
 		visit("plugin", &x.Plugin)
 		visit("provider", &x.Provider)
@@ -402,6 +406,8 @@ func binaryFields(value any, visit func(string, any)) bool {
 		visit("ClearHeaders", &x.ClearHeaders)
 		visit("DropChunk", &x.DropChunk)
 	case *pluginapi.UsageRecord:
+		visit("ExecutionRequestID", &x.ExecutionRequestID)
+		visit("Attempt", &x.Attempt)
 		visit("RequestID", &x.RequestID)
 		visit("TraceID", &x.TraceID)
 		visit("SelectionID", &x.SelectionID)
@@ -433,6 +439,8 @@ func binaryFields(value any, visit func(string, any)) bool {
 		visit("Failure", &x.Failure)
 		visit("Detail", &x.Detail)
 		visit("ResponseHeaders", &x.ResponseHeaders)
+		visit("ResponseHeadersCapturedAt", &x.ResponseHeadersCapturedAt)
+		visit("ResponseHeaderCapturedAt", &x.ResponseHeaderCapturedAt)
 	case *rpcAuthLoginPollRequest:
 		visit("Provider", &x.Provider)
 		visit("State", &x.State)
@@ -701,6 +709,11 @@ func binaryFields(value any, visit func(string, any)) bool {
 		visit("Metadata", &x.Metadata)
 		visit("host_callback_id", &x.HostCallbackID)
 	case *rpcSchedulerPickRequest:
+		visit("codex_send_id", &x.CodexSendID)
+		visit("RequestID", &x.RequestID)
+		visit("Attempt", &x.Attempt)
+		visit("HostAffinityAuthID", &x.HostAffinityAuthID)
+		visit("HostAffinityStatus", &x.HostAffinityStatus)
 		visit("Plugin", &x.Plugin)
 		visit("Provider", &x.Provider)
 		visit("Providers", &x.Providers)

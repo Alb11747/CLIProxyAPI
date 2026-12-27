@@ -21,8 +21,8 @@ import (
 )
 
 type captureClaudeUsagePlugin struct {
-	authID  string
 	records chan usage.Record
+	authID  string
 }
 
 func (p *captureClaudeUsagePlugin) HandleUsage(_ context.Context, record usage.Record) {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
@@ -113,7 +114,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	// Apply cloaking (system prompt injection, fake user ID, sensitive word obfuscation)
 	// based on client type and configuration.
 	isProbeOrHelper := isClaudeProbeOrHelperRequestDoc(doc)
-	explicitCacheMode := isExplicitPromptCacheModeDoc(doc, originalPayload, req.Payload)
+	explicitCacheMode := strings.EqualFold(strings.TrimSpace(incomingHeaders.Get(promptCacheModeHeader)), "explicit") || isExplicitPromptCacheModeDoc(doc, originalPayload, req.Payload)
 	if explicitCacheMode {
 		ctx = withExplicitPromptCacheMode(ctx, true)
 	}
@@ -183,7 +184,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	// first-user marker cannot suppress system/latest-user breakpoints.
 	// cloaked and confirmedClaudeCode are mutually exclusive: resolveClaudeWirePolicy
 	// forces Cloak off for a confirmed native client.
-	cpaOwnsCacheControl := shouldEnsureCacheControlDoc(doc, cloaked, confirmedClaudeCode, originalPayload, req.Payload)
+	cpaOwnsCacheControl := !explicitCacheMode && shouldEnsureCacheControlDoc(doc, cloaked, confirmedClaudeCode, originalPayload, req.Payload)
 	if cpaOwnsCacheControl {
 		ensureCacheControlDoc(doc)
 	}
@@ -365,7 +366,10 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			helps.RecordAPIResponseError(ctx, e.cfg, decErr)
 			msg := fmt.Sprintf("failed to decode error response body: %v", decErr)
 			helps.LogWithRequestID(ctx).Warn(msg)
-			errClassified := classifyClaudeUpstreamErrorWithCooling(httpResp.StatusCode, httpResp.Header, []byte(msg), e.modelLevelCooling())
+			if errRetry := helps.ClaudeRefusalRetry(ctx, auth, opts, httpResp.StatusCode, extractClaudeRateLimitHeaders(httpResp.Header)); errRetry != nil {
+				return resp, errRetry
+			}
+			errClassified := e.classifyUpstreamError(httpResp.StatusCode, httpResp.Header, []byte(msg))
 			if fastRequest {
 				return resp, wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, errClassified)
 			}
@@ -385,10 +389,13 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		if errClose := errBody.Close(); errClose != nil {
 			log.Errorf("response body close error: %v", errClose)
 		}
+		if errRetry := helps.ClaudeRefusalRetry(ctx, auth, opts, httpResp.StatusCode, extractClaudeRateLimitHeaders(httpResp.Header)); errRetry != nil {
+			return resp, errRetry
+		}
 		if fastRequest {
 			return resp, newClaudeFastDirectResponseError(httpResp, b)
 		}
-		return resp, classifyClaudeUpstreamErrorWithCooling(httpResp.StatusCode, httpResp.Header, b, e.modelLevelCooling())
+		return resp, e.classifyUpstreamError(httpResp.StatusCode, httpResp.Header, b)
 	}
 	decodedBody, err := decodeResponseBody(httpResp.Body, claudeResponseContentEncoding(httpResp.Header))
 	if err != nil {

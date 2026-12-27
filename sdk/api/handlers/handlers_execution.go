@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -41,6 +42,14 @@ func (h *BaseAPIHandler) ExecuteWithAuthManager(ctx context.Context, handlerType
 	return h.executeWithAuthManager(ctx, handlerType, modelName, rawJSON, alt, false)
 }
 
+// ExecuteWithAuthManagerAndKeepAlive keeps nonstreaming responses alive when
+// enabled, except when a Codex capacity failure must still be able to send a 503.
+func (h *BaseAPIHandler) ExecuteWithAuthManagerAndKeepAlive(c *gin.Context, ctx context.Context, handlerType, modelName string, rawJSON []byte, alt string) ([]byte, http.Header, *interfaces.ErrorMessage) {
+	return h.executeWithAuthManagerFormats(ctx, handlerType, handlerType, modelName, rawJSON, alt, false, modelExecutionOptions{
+		StartKeepAlive: func() func() { return h.StartNonStreamingKeepAlive(c, ctx) },
+	})
+}
+
 // ExecuteImageWithAuthManager executes an OpenAI-compatible image endpoint request.
 func (h *BaseAPIHandler) ExecuteImageWithAuthManager(ctx context.Context, handlerType, modelName string, rawJSON []byte, alt string) ([]byte, http.Header, *interfaces.ErrorMessage) {
 	return h.executeWithAuthManager(ctx, handlerType, modelName, rawJSON, alt, true)
@@ -64,6 +73,11 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		return nil, nil, errMsg
 	}
 	if routeDecision.ExecutorPluginID != "" {
+		coreauth.AllowOrdinaryClaudeKeepAlive(ctx)
+		if start := execOptions.StartKeepAlive; start != nil {
+			stop := start()
+			defer stop()
+		}
 		return h.executeWithPluginExecutor(ctx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	var providers []string
@@ -107,6 +121,7 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	}
 	afterAuthCapture := &requestAfterAuthCapture{}
 	lifecycle := h.newRequestLifecycleTracker(ctx, entryProtocol, normalizedModel, originalRequestedModel, false, reqMeta, execOptions.SkipInterceptorPluginID)
+	ctx = coreexecutor.WithSelectionAttemptTracker(coreexecutor.WithRequestExecutionID(ctx, lifecycle.requestID()))
 	opts := coreexecutor.Options{
 		Stream:                      false,
 		Alt:                         alt,
@@ -205,6 +220,7 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 	}
 	afterAuthCapture := &requestAfterAuthCapture{}
 	lifecycle := h.newRequestLifecycleTracker(ctx, handlerType, normalizedModel, originalRequestedModel, false, reqMeta, execOptions.SkipInterceptorPluginID)
+	ctx = coreexecutor.WithSelectionAttemptTracker(coreexecutor.WithRequestExecutionID(ctx, lifecycle.requestID()))
 	opts := coreexecutor.Options{
 		Stream:                      false,
 		Alt:                         alt,
@@ -268,6 +284,7 @@ func (h *BaseAPIHandler) executeWithPluginExecutor(ctx context.Context, entryPro
 	execCtx, nestedTracker := withNestedExecutionTracker(coreusage.WithStream(ctx, false))
 	execCtx, measurementCollector := helps.WithPluginUsageMeasurementCollector(execCtx)
 	req, opts, lifecycle, interceptErr := h.preparePluginExecutorRequest(execCtx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, false, execOptions)
+	execCtx = coreexecutor.WithSelectionAttemptTracker(coreexecutor.WithRequestExecutionID(execCtx, lifecycle.requestID()))
 	if interceptErr != nil {
 		lifecycle.completeError(execCtx, interceptErr)
 		return nil, nil, interceptErr
@@ -338,6 +355,7 @@ func (h *BaseAPIHandler) countWithPluginExecutor(ctx context.Context, handlerTyp
 		ctx = grant.usageContext(ctx, originalRequestedModel)
 	}
 	req, opts, lifecycle, interceptErr := h.preparePluginExecutorRequest(ctx, handlerType, handlerType, modelName, originalRequestedModel, rawJSON, alt, false, execOptions)
+	ctx = coreexecutor.WithSelectionAttemptTracker(coreexecutor.WithRequestExecutionID(ctx, lifecycle.requestID()))
 	if interceptErr != nil {
 		lifecycle.completeError(ctx, interceptErr)
 		return nil, nil, interceptErr

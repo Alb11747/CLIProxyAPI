@@ -241,6 +241,13 @@ func TestResponsesWebsocketIdleUpstreamEOFIsSilent(t *testing.T) {
 		read()
 		_ = c.WriteMessage(websocket.TextMessage, []byte(lossCompleted))
 		if index == 1 {
+			// Wait until the proxy has consumed EOF and closed its side. Merely
+			// returning would race the continuation against the deferred close.
+			tcpConn := c.UnderlyingConn().(*net.TCPConn)
+			if errClose := tcpConn.CloseWrite(); errClose != nil {
+				t.Error(errClose)
+			}
+			_, _ = tcpConn.Read(make([]byte, 1))
 			close(closed)
 			return
 		}

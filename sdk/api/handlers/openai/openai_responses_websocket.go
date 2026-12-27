@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexfunding"
 	"io"
 	"net"
 	"net/http"
@@ -49,6 +50,28 @@ const (
 )
 
 var responsesWebsocketCompressionEnabled atomic.Bool
+
+// replaysPinnedOutput distinguishes a full replay containing an item from the
+// previous upstream from an independent, self-contained response.create.
+func replaysPinnedOutput(payload, output []byte) bool {
+	ids := map[string]bool{}
+	for _, item := range util.ParseGJSONBytesNoCopy(output).Array() {
+		if id := item.Get("id").String(); id != "" {
+			ids[id] = true
+		}
+	}
+	for _, item := range ojson.GetBytesNoCopy(payload, "input").Array() {
+		if ids[item.Get("id").String()] {
+			return true
+		}
+	}
+	return false
+}
+
+// DrainWebsockets closes idle sockets and lets current responses finish up to the deadline.
+func (h *OpenAIResponsesAPIHandler) DrainWebsockets(ctx context.Context) error {
+	return h.websockets.Drain(ctx)
+}
 
 // responsesWebsocketBeforeTerminalWriteHook is an optional test-only hook invoked
 // after terminal close ownership is claimed and before writing terminal frames.
@@ -570,6 +593,12 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	// Apply the policy before routing so plugin callbacks inherit it as well.
 	socketCtx, cancelSocket := context.WithCancelCause(logging.WithDeferredAPIRequestCaptureDisabled(c.Request.Context()))
 	defer cancelSocket(nil)
+	drain, registered := h.websockets.Register(conn, cancelSocket)
+	if !registered {
+		_ = conn.Close()
+		return
+	}
+	defer h.websockets.Unregister(conn)
 	c.Request = c.Request.WithContext(socketCtx)
 	upgradeRequest := c.Request.Clone(socketCtx)
 	upgradeScope := ""
@@ -639,7 +668,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	var clientDisconnected atomic.Bool
 	input, inputDone := readResponsesWebsocketInput(socketCtx, cancelSocket, conn, func(payload []byte) error {
 		return h.forwardResponsesWebsocketInterrupt(socketCtx, passthroughSessionID, payload)
-	}, localInterrupt, writer, wsTimelineLog, &inputEpoch, &clientDisconnected)
+	}, localInterrupt, writer, wsTimelineLog, &inputEpoch, &clientDisconnected, drain)
 	var duplexInput <-chan cliproxyexecutor.WebsocketInput
 	if codexResponseSteering {
 		duplexInput = input
@@ -743,6 +772,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 
 	var wsTerminateErr error
 	defer func() {
+		select {
+		case <-drain:
+			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseServiceRestart, "server draining"), time.Time{})
+		default:
+		}
 		releaseResponsesWebsocketToolCaches(downstreamSessionKey)
 		if wsTerminateErr != nil {
 			appendWebsocketTimelineDisconnect(wsTimelineLog, wsTerminateErr, time.Now())
@@ -846,11 +880,18 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	}
 
 	for {
+		select {
+		case <-drain:
+			return
+		default:
+		}
 		var msgType int
 		var payload []byte
 		var msgEpoch uint64
 		var errReadMessage error
 		select {
+		case <-drain:
+			return
 		case message, ok := <-input:
 			if !ok {
 				errReadMessage = context.Cause(socketCtx)
@@ -1192,7 +1233,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		var completedPendingToolCallIDs []string
 		var forwardErrMsg *interfaces.ErrorMessage
 
-		turnExecutionParent := coreauth.WithFreshRequestContinuitySession(executionParent)
+		turnExecutionParent := codexfunding.NewTurn(coreauth.WithFreshRequestContinuitySession(executionParent))
 		for {
 			lastAttemptedAuthID = pinnedAuthID
 			attemptedUpstreamMode = responsesWebsocketUpstreamModeUnknown
@@ -1323,6 +1364,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			var failoverInPlace bool
 			var downstreamCommitted atomic.Bool
 			replayPinnedAuthFailure := func(errMsg *interfaces.ErrorMessage) bool {
+				// A charged HTTP attempt is terminal for this downstream turn even
+				// when no output reached the client and another credential is ready.
+				if codexfunding.Spent(turnExecutionParent) {
+					return false
+				}
 				if cliproxyexecutor.IsUpstreamWebsocketTurnError(errMsg.Error) {
 					// The upstream websocket was lost: tell the client, keep its socket open, and
 					// fence the input it sent before the loss. A refused continuation is not a loss.
@@ -1350,6 +1396,14 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					!isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) &&
 					!isOverload {
 					return false
+				}
+				// An internal pin owns its upstream state even when a client sends full input.
+				// Preserve the fork's explicit replay close before any alternative dispatch.
+				pinned, _ := sessionAuthByID(executionAuthID)
+				if executionAuthID != "" && pinnedAuthAttempted && (requestRequiresCurrentUpstreamWebsocket || (pinned != nil && strings.EqualFold(pinned.Provider, "xai")) || replaysPinnedOutput(payload, lastResponseOutput)) && !downstreamCommitted.Load() && responsesWebsocketErrorStatus(errMsg) == http.StatusTooManyRequests && turnDisconnectState.hasAlternativeTarget(h, lastAttemptedAuthID) {
+					replayClosing.Store(true)
+					replayedPinnedAuthFailure = true
+					return true
 				}
 				if !requestRequiresCurrentUpstreamWebsocket {
 					if retriedPinnedFailover || downstreamCommitted.Load() {
@@ -1405,7 +1459,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					canComplete: func() bool {
 						return usage.StreamDeliverySupported(cliCtx)
 					},
-					clientDisconnected: clientDisconnected.Load,
+					clientDisconnected: clientDisconnected.Load, drain: drain, outputContext: cliCtx,
 				},
 			)
 			if !replayedPinnedAuthFailure {
@@ -1442,7 +1496,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				break
 			}
 			if forwardErrMsg != nil {
-				if failoverInPlace {
+				if failoverInPlace && !codexfunding.Spent(turnExecutionParent) {
 					retriedPinnedFailover = true
 					if lastAttemptedAuthID != "" {
 						excludedAuthIDs = append(excludedAuthIDs, lastAttemptedAuthID)

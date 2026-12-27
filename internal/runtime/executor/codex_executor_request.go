@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexfunding"
 	"io"
 	"math"
 	"net/http"
@@ -120,6 +121,10 @@ func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Aut
 	if req == nil {
 		return nil
 	}
+	clientHeaders := util.ResolveClientHeaders(req)
+	if clientHeaders == nil {
+		clientHeaders = req.Header.Clone()
+	}
 	reqCtx := e.withCodexExtraUserAgents(req.Context())
 	apiKey, _ := codexCredsForRequest(reqCtx, auth, req.Header)
 	if codexUseSIWCForRequest(reqCtx, auth, req.Header) && req.URL != nil && req.URL.Scheme == "https" &&
@@ -142,6 +147,7 @@ func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Aut
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(req, attrs)
+	applyConfiguredCodexIdentity(req.Header, e.cfg, clientHeaders)
 	alignCodexContentEncoding(req)
 	return nil
 }
@@ -155,6 +161,11 @@ func (e *CodexExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth
 		ctx = req.Context()
 	}
 	ctx = e.withCodexExtraUserAgents(ctx)
+	// Raw authenticated HTTP does not carry a scheduler verdict. Strict
+	// inference must go through the guarded Codex executor.
+	if codexfunding.Required() && req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return nil, codexfunding.ErrDenied
+	}
 	httpReq := req.WithContext(ctx)
 	if err := e.PrepareRequest(httpReq, auth); err != nil {
 		return nil, err
@@ -185,6 +196,9 @@ func normalizeCodexHTTPOptionsDoc(doc *ojson.Doc, stream bool) {
 }
 
 func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, doc *ojson.Doc, headers http.Header) (string, error) {
+	if sharedKey := helps.CodexSharedPromptCacheKey(ctx, from, headers); sharedKey != "" {
+		return sharedKey, nil
+	}
 	isChat := sourceFormatEqual(from, sdktranslator.FormatOpenAI)
 	isClaude := sourceFormatEqual(from, sdktranslator.FormatClaude)
 	if isClaude {
@@ -376,9 +390,25 @@ func decodeCodexUpstreamResponse(resp *http.Response) error {
 }
 
 // doCodexRequest retries a rejected zstd body once without rerunning payload rules.
-func doCodexRequest(client *http.Client, req *http.Request, upstreamBody []byte, prepareHeaders func(*http.Request), responseReady func(*http.Response)) (*http.Response, error) {
+func doCodexRequest(client *http.Client, req *http.Request, auth *cliproxyauth.Auth, upstreamBody []byte, prepareHeaders func(*http.Request), responseReady func(*http.Response)) (*http.Response, error) {
 	alignCodexContentEncoding(req)
 	compressed := req.Header.Get("Content-Encoding") == "zstd"
+	id := ""
+	if auth != nil {
+		id = auth.ID
+	}
+	credit, err := codexfunding.Consume(req.Context(), id)
+	if err != nil {
+		return nil, err
+	}
+	if credit {
+		// A credit grant covers a single non-replayable POST. Never follow redirects,
+		// replay rejected compression, or let the transport rewind the body.
+		single := *client
+		single.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &single
+		req.GetBody = nil
+	}
 	resp, errDo := client.Do(req)
 	if errDo != nil {
 		return nil, errDo
@@ -389,7 +419,7 @@ func doCodexRequest(client *http.Client, req *http.Request, upstreamBody []byte,
 	if errDecode := decodeCodexUpstreamResponse(resp); errDecode != nil {
 		return nil, errDecode
 	}
-	if !compressed || (resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnsupportedMediaType) {
+	if credit || !compressed || (resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnsupportedMediaType) {
 		return resp, nil
 	}
 	if errClose := resp.Body.Close(); errClose != nil {
@@ -599,6 +629,7 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 			attrs = auth.Attributes
 		}
 		util.ApplyCustomHeadersFromAttrs(r, attrs, ginHeaders)
+		applyConfiguredCodexIdentity(r.Header, cfg, ginHeaders)
 		return
 	}
 
@@ -609,7 +640,11 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 	misc.EnsureHeader(r.Header, ginHeaders, "X-Client-Request-Id", "")
 	misc.EnsureHeader(r.Header, ginHeaders, "X-Codex-Window-Id", "")
 	misc.EnsureHeader(r.Header, ginHeaders, "Thread-Id", "")
-	misc.EnsureHeader(r.Header, ginHeaders, "Session-Id", "")
+	// Keep the builder's opt-in affinity; ordinary requests still forward their native session ID.
+	sharedKey := helps.CodexSharedPromptCacheKey(r.Context(), sdktranslator.FormatOpenAIResponse, ginHeaders)
+	if sharedKey == "" || r.Header.Get("Session-Id") != sharedKey {
+		misc.EnsureHeader(r.Header, ginHeaders, "Session-Id", "")
+	}
 	ensureMultiValueHeader(r.Header, ginHeaders, "X-Codex-Exclude")
 	ensureMultiValueHeader(r.Header, ginHeaders, "X-Codex-Exclude-Stream-Fields")
 	misc.EnsureHeader(r.Header, ginHeaders, "X-Openai-Internal-Codex-Responses-Lite", "")
@@ -643,6 +678,7 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 	}
 	util.ApplyCustomHeadersFromAttrs(r, attrs, ginHeaders)
 	applyCodexCloakingHeaders(r.Header, cfg, auth)
+	applyConfiguredCodexIdentity(r.Header, cfg, ginHeaders)
 }
 
 const codexRoutingHintHeader = "X-Codex-Routing-Hint"
@@ -698,6 +734,9 @@ func codexOperatorHeaderValue(ctx context.Context, auth *cliproxyauth.Auth, clie
 }
 
 func isCodexCloakingDisabled(cfg *config.Config, auth *cliproxyauth.Auth) bool {
+	if cfg != nil && cfg.Codex.ClientIdentity != "" {
+		return true // The global mode owns identity instead of legacy cloaking.
+	}
 	if auth != nil && auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
 		cfg = cfg.ForAPIKey()
 	}
@@ -727,6 +766,32 @@ func applyCodexCloakingHeaders(headers http.Header, cfg *config.Config, auth *cl
 	}
 	headers.Set("User-Agent", userAgent)
 	headers.Set("Originator", codexOriginator)
+}
+
+// Configured identity has global precedence over credential and model defaults.
+func applyConfiguredCodexIdentity(headers http.Header, cfg *config.Config, client http.Header) {
+	if cfg == nil {
+		return
+	}
+	if cfg.Codex.ClientIdentity == "passthrough" {
+		for _, name := range []string{"Originator", "User-Agent", "Version"} {
+			deleteHeaderCaseInsensitive(headers, name)
+			if values := client.Values(name); len(values) > 0 {
+				headers[name] = append([]string(nil), values...)
+			}
+		}
+		return
+	}
+	if cfg.Codex.ClientIdentity != "desktop" {
+		return
+	}
+	for name, value := range cfg.Codex.IdentityHeaders {
+		if value == "" {
+			deleteHeaderCaseInsensitive(headers, name)
+		} else {
+			setHeaderCasePreserved(headers, name, value)
+		}
+	}
 }
 
 func normalizeCodexInstructions(body []byte, nativeRequest ...bool) []byte {

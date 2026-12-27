@@ -1,5 +1,11 @@
 # SDK Advanced: Executors & Translators
 
+Native plugin libraries load from process-scoped shadow copies. On hosts with a
+`noexec` system temporary directory, set `CLIPROXY_PLUGIN_SHADOW_DIR` to a private,
+writable directory on an executable filesystem. Only plugin staging uses this
+override; other temporary files keep the system default. Without it, staging uses
+`<system-temp>/cliproxy-pluginhost/pid-<pid>` as before.
+
 This guide explains how to extend the embedded proxy with custom providers and schemas using the SDK. You will:
 - Implement a provider executor that talks to your upstream API
 - Register request/response translators for schema conversion

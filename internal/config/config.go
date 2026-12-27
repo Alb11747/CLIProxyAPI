@@ -210,6 +210,9 @@ type Config struct {
 	// the auth/OAuth token file). Default false preserves the per-client "auto" behavior.
 	DisableClaudeCloakMode bool `yaml:"disable-claude-cloak-mode" json:"disable-claude-cloak-mode"`
 
+	// RejectClaudeCloaking rejects requests that would require the Claude CLI disguise.
+	RejectClaudeCloaking bool `yaml:"reject-claude-cloaking" json:"reject-claude-cloaking"`
+
 	// OpenAICompatibility defines OpenAI API compatibility configurations for external providers.
 	OpenAICompatibility []OpenAICompatibility `yaml:"openai-compatibility" json:"openai-compatibility"`
 

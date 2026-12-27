@@ -70,7 +70,8 @@ func assertIssue7521PoolCooldownError(t *testing.T, err error, wantMessage strin
 	if got := statusCodeFromError(err); got != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want 429", got)
 	}
-	if !strings.Contains(err.Error(), wantMessage) {
+	// The public cooldown summary redacts account details. The original cause remains inspectable.
+	if !strings.Contains(err.Error(), wantMessage) && (errors.Unwrap(err) == nil || !strings.Contains(errors.Unwrap(err).Error(), wantMessage)) {
 		t.Fatalf("error = %q, want upstream message %q preserved", err.Error(), wantMessage)
 	}
 	var marker interface{ IsModelCooldown() bool }

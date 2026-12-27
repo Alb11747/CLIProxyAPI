@@ -182,6 +182,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 	execCtx, nestedTracker := withNestedExecutionTracker(coreusage.WithStream(ctx, true))
 	execCtx, measurementCollector := helps.WithPluginUsageMeasurementCollector(execCtx)
 	req, opts, lifecycle, interceptErr := h.preparePluginExecutorRequest(execCtx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, true, execOptions)
+	execCtx = coreexecutor.WithSelectionAttemptTracker(coreexecutor.WithRequestExecutionID(execCtx, lifecycle.requestID()))
 	if interceptErr != nil {
 		lifecycle.completeError(execCtx, interceptErr)
 		errChan := make(chan *interfaces.ErrorMessage, 1)
@@ -523,6 +524,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		return nil, nil, errChan
 	}
 	if routeDecision.ExecutorPluginID != "" {
+		coreauth.AllowOrdinaryClaudeKeepAlive(ctx)
 		return h.streamWithPluginExecutor(ctx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions, ctx)
@@ -566,6 +568,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 	afterAuthCapture := &requestAfterAuthCapture{}
 	lifecycle := h.newRequestLifecycleTracker(ctx, entryProtocol, normalizedModel, originalRequestedModel, true, reqMeta, execOptions.SkipInterceptorPluginID)
+	ctx = coreexecutor.WithSelectionAttemptTracker(coreexecutor.WithRequestExecutionID(ctx, lifecycle.requestID()))
 	opts := coreexecutor.Options{
 		Stream:                       true,
 		Alt:                          alt,
@@ -869,7 +872,8 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		if streamCanceledBeforeRead || bootstrapErr != nil || bootstrapStreamErr == nil {
 			break
 		}
-		if bootstrapRetries >= maxBootstrapRetries || !bootstrapEligible(bootstrapStreamErr) {
+		retryCtx, quotaError, quotaAllowed := h.AuthManager.SubscriptionStreamRetry(ctx, opts, bootstrapStreamErr)
+		if quotaError && !quotaAllowed || !quotaError && (bootstrapRetries >= maxBootstrapRetries || !bootstrapEligible(bootstrapStreamErr)) {
 			bootstrapErr = executionErrorMessage(bootstrapStreamErr)
 			break
 		}
@@ -884,10 +888,11 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			}
 		}
 		bootstrapRetries++
+		ctx = retryCtx
 		retryResult, retryErr := h.AuthManager.ExecuteStream(ctx, providers, req, opts)
 		if retryErr != nil {
 			originalBootstrapErr := executionErrorMessage(bootstrapStreamErr)
-			if isAuthSelectionUnavailable(retryErr) && originalBootstrapErr.StatusCode >= http.StatusInternalServerError {
+			if isAuthSelectionUnavailable(retryErr) && (originalBootstrapErr.StatusCode == http.StatusTooManyRequests || originalBootstrapErr.StatusCode >= http.StatusInternalServerError) {
 				bootstrapErr = originalBootstrapErr
 			} else {
 				bootstrapErr = executionErrorMessage(enrichAuthSelectionError(retryErr, providers, normalizedModel))

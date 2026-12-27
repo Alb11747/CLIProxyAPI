@@ -221,6 +221,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Client.Codex.OptimizeMultiAgentV2 != newCfg.Client.Codex.OptimizeMultiAgentV2 {
 		changes = append(changes, fmt.Sprintf("client.codex.optimize-multi-agent-v2: %t -> %t", oldCfg.Client.Codex.OptimizeMultiAgentV2, newCfg.Client.Codex.OptimizeMultiAgentV2))
 	}
+	if oldCfg.Client.Codex.CanonicalPicker != newCfg.Client.Codex.CanonicalPicker {
+		changes = append(changes, fmt.Sprintf("client.codex.canonical-picker: %t -> %t", oldCfg.Client.Codex.CanonicalPicker, newCfg.Client.Codex.CanonicalPicker))
+	}
 	oldCodexExtraUAs := config.NormalizeCodexExtraUserAgents(oldCfg.Client.Codex.ExtraUserAgents)
 	newCodexExtraUAs := config.NormalizeCodexExtraUserAgents(newCfg.Client.Codex.ExtraUserAgents)
 	if !slices.Equal(oldCodexExtraUAs, newCodexExtraUAs) {

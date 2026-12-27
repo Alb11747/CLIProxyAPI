@@ -117,6 +117,7 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 		}
 		req := (&http.Request{Header: headers}).WithContext(ctx)
 		util.ApplyCustomHeadersFromAttrs(req, attrs, ginHeaders)
+		applyConfiguredCodexIdentity(headers, cfg, ginHeaders)
 		return headers
 	}
 
@@ -170,6 +171,11 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 				headers[key] = append([]string(nil), values...)
 			}
 		}
+		// The opt-in scope changes cache affinity, not the native conversation ID.
+		if sharedKey := helps.CodexSharedPromptCacheKey(ctx, sdktranslator.FormatOpenAIResponse, ginHeaders); sharedKey != "" {
+			deleteHeaderCaseInsensitive(headers, "Session-Id")
+			setHeaderCasePreserved(headers, "session_id", sharedKey)
+		}
 	}
 	if originator := strings.TrimSpace(ginHeaders.Get("Originator")); originator != "" {
 		headers.Set("Originator", originator)
@@ -193,6 +199,7 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 	req := (&http.Request{Header: headers}).WithContext(ctx)
 	util.ApplyCustomHeadersFromAttrs(req, attrs, ginHeaders)
 	applyCodexCloakingHeaders(headers, cfg, auth)
+	applyConfiguredCodexIdentity(headers, cfg, ginHeaders)
 
 	return headers
 }

@@ -633,6 +633,21 @@ func (c *SessionCache) getWithAffinityOnly(cacheKey, querySessionID string) (str
 	return "", "", false, false, false
 }
 
+// Peek observes a live binding without TTL refresh, eviction-order changes, or
+// expired-entry cleanup. Inspection must not change subsequent routing state.
+func (c *SessionCache) Peek(sessionID string) (string, bool) {
+	if c == nil || sessionID == "" {
+		return "", false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entry, ok := c.entries[sessionID]
+	if !ok || !time.Now().Before(entry.expiresAt) {
+		return "", false
+	}
+	return entry.authID, true
+}
+
 // GetAndRefresh retrieves the auth ID bound to a session and refreshes the TTL
 // for every identifier known to represent the same logical session.
 func (c *SessionCache) GetAndRefresh(sessionID string) (string, bool) {

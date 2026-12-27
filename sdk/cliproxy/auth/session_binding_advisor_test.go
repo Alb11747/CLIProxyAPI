@@ -902,7 +902,7 @@ func TestSessionBindingAdvisor_Issue9109_FullSchedulerPrecedenceAndHardExclusion
 		return manager, sched
 	}
 
-	t.Run("full scheduler handles request and suppresses advisor and affinity lookup", func(t *testing.T) {
+	t.Run("full scheduler suppresses advisor and leaves native affinity unbound", func(t *testing.T) {
 		manager, sched := setup(t)
 		sched.fullPick = func(_ context.Context, _ pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
 			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: "prec-a"}, true, nil
@@ -922,8 +922,8 @@ func TestSessionBindingAdvisor_Issue9109_FullSchedulerPrecedenceAndHardExclusion
 		if sched.fullCalls != 1 || sched.advisorCalls != 0 {
 			t.Fatalf("calls (full=%d, advisor=%d), want (1, 0)", sched.fullCalls, sched.advisorCalls)
 		}
-		if found, status := manager.LookupSessionAffinity("claude", "claude-sonnet-4-5", "sess-prec-1"); status != "unsupported" || found != nil {
-			t.Fatalf("LookupSessionAffinity() = (%v, %q), want (nil, unsupported)", found, status)
+		if found, status := manager.LookupSessionAffinity("claude", "claude-sonnet-4-5", "sess-prec-1"); status != "unbound" || found != nil {
+			t.Fatalf("LookupSessionAffinity() = (%v, %q), want (nil, unbound)", found, status)
 		}
 	})
 

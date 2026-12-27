@@ -467,6 +467,9 @@ client:
     # Default false. Applies to both OAuth and API-key credentials across providers.
     # Legacy provider paths migrate here; this path wins conflicts, including explicit false.
     optimize-multi-agent-v2: false
+    # Hide other providers, account prefixes, and duplicate aliases in the Codex picker.
+    # Those IDs remain routable and keep their model metadata. Does not apply in Home mode.
+    canonical-picker: false
     # Additional client User-Agent identifiers (case-insensitive product prefixes, e.g. "orca_desktop"
     # or "orca_desktop/") recognized as Codex clients on top of the built-in Codex client User-Agents.
     # Built-in Codex client User-Agents are always recognized regardless of this setting.
@@ -488,6 +491,12 @@ client:
 # Shared upstream behavior applies to OAuth and API-key credentials.
 upstream:
   codex:
+    # Keep a Responses generation routed solely to local Codex pending during a confirmed capacity rejection.
+    # Retries the same upstream model before the first response payload. If the cooldown
+    # exceeds the proxy's 20-second budget, clients receive a retryable overload response.
+    # Enable stream-bootstrap-buffering to catch rejections after the upstream handshake.
+    # Default: false.
+    wait-for-model-capacity: false
     # Experimental full-duplex Codex Responses WebSocket steering (default: false).
     # Keeps one upstream account/model per socket; accepted input is never replayed.
     response-steering: false
@@ -504,6 +513,14 @@ upstream:
     websocket-compression: true
     # Disable forcing the official Codex User-Agent and Originator headers on HTTP/SSE and WebSocket requests.
     disable-codex-cloaking: false
+    # One hot-reloadable mode for all Codex and official OpenAI requests:
+    # client-identity: desktop  # or passthrough (preserves caller identity)
+    # An omitted mode retains legacy behavior and credential cloaking settings.
+    # Desktop version stays here; empty values remove stale headers.
+    # identity-headers:
+    #   Originator: "Codex Desktop"
+    #   User-Agent: "Codex Desktop/0.167.0-alpha.3.2 (Windows 10.0.26200; x86_64) dumb (Codex Desktop; 0.167.0-alpha.3.2)"
+    #   Version: ""
     # Hold back the frames that carry nothing the client has seen - the handshake (response.created,
     # response.in_progress, the websocket metadata frames), keepalive heartbeats, and the *.added
     # announcements of an item or part that is still empty - until the upstream emits its first
@@ -581,6 +598,11 @@ upstream:
     model-level-cooling: false
 
   claude:
+    # Retry native Anthropic overloads on local Claude Messages routes before useful output.
+    # Cooldowns outside the proxy's 20-second retry budget are handed back as overloads.
+    # With the quota router, enable after upgrading to a version that handles Claude capacity markers.
+    wait-for-model-capacity: false
+
     # When true, scope quota cooldowns to the requested model rather than cooling down
     # the entire credential across all sibling models. Default is false.
     model-level-cooling: false
@@ -627,6 +649,9 @@ upstream:
     # API-key overrides use api-keys.claude[].keys[].cloak.mode.
     disable-claude-cloak-mode: false
 
+    # Reject requests that would use Claude Code cloaking instead of rewriting them.
+    # Confirmed native clients and requests configured to pass through remain allowed.
+    reject-claude-cloaking: false
     # Optional provider-wide defaults for cloaked Claude requests (inherited by OAuth credentials
     # and cloaked API-key profiles; per-credential auth attributes and api-keys.claude[].keys[].cloak
     # override these values). Defaults remain unchanged when omitted.

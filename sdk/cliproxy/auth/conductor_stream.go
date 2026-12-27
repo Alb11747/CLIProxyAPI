@@ -165,10 +165,17 @@ func validateStreamResult(result *cliproxyexecutor.StreamResult, err error) (*cl
 	return result, nil
 }
 
-func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamChunk) ([]cliproxyexecutor.StreamChunk, bool, error) {
+func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamChunk, waits ...*capacityWait) ([]cliproxyexecutor.StreamChunk, bool, error) {
+	var wait *capacityWait
+	if len(waits) > 0 {
+		wait = waits[0]
+	}
 	if ch == nil {
 		return nil, true, nil
 	}
+	buffered := make([]cliproxyexecutor.StreamChunk, 0, 1)
+	var preambleBytes int
+	var release <-chan time.Time
 	sawIncomplete := false
 	for {
 		var (
@@ -184,6 +191,8 @@ func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamC
 				select {
 				case <-ctx.Done():
 					return nil, false, ctx.Err()
+				case <-release:
+					return buffered, false, nil
 				case chunk, ok = <-ch:
 				}
 			}
@@ -205,7 +214,25 @@ func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamC
 		if sawIncomplete {
 			chunk.Incomplete = true
 		}
-		return []cliproxyexecutor.StreamChunk{chunk}, false, nil
+		buffered = append(buffered, chunk)
+		if len(chunk.Payload) > 0 {
+			if wait != nil && wait.provider == "claude" && preambleBytes < 64<<10 {
+				preamble, overload := inspectClaudeCapacityEvent(chunk.Payload)
+				if overload != nil {
+					return nil, false, overload
+				}
+				preambleBytes += len(chunk.Payload)
+				if preamble && preambleBytes < 64<<10 && time.Now().Before(wait.deadline) {
+					if release == nil {
+						timer := time.NewTimer(time.Until(wait.deadline))
+						defer timer.Stop()
+						release = timer.C
+					}
+					continue
+				}
+			}
+			return buffered, false, nil
+		}
 	}
 }
 
@@ -418,6 +445,9 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 				recordCtx = context.WithoutCancel(recordCtx)
 			}
 			active := currentAuth()
+			if sawCompleted && !sawIncomplete {
+				recordSubscriptionReplacement(ctx, provider, active.ID)
+			}
 			m.recordExecutionResult(recordCtx, Result{AuthID: active.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, startedAt: attemptStart, AccessToken: currentAccessToken(active), CredentialVersion: active.CredentialVersion, RegistrationEpoch: active.RegistrationEpoch, ExecutionSeq: executionSeq}, active, ephemeralResult)
 		}
 		defer func() {
@@ -464,6 +494,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 				entry := logEntryWithRequestID(ctx)
 				warnLogUpstreamFailure(ctx, entry, provider, resultModel, active, time.Since(streamStart), chunk.Err)
 				rerr := resultErrorFromError(chunk.Err)
+				recordSubscriptionQuota(ctx, provider, active.ID, chunk.Err)
 				action, okAction := matchRequestScopedErrorAction(active, chunk.Err, m.requestScopedErrorConfig(ctx))
 				result := Result{AuthID: active.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: opts, AccessToken: currentAccessToken(active), CredentialVersion: active.CredentialVersion, RegistrationEpoch: active.RegistrationEpoch, ExecutionSeq: executionSeq}
 				result.RetryAfter = retryAfterFromError(chunk.Err)
@@ -1018,6 +1049,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 }
 
 func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, routeModel, executionModel string, execModels []string, pooled bool, aliasResult OAuthModelAliasResult, routing *apiKeyModelRoutingSnapshot, allowRetry bool, ephemeralResult bool, onUpstreamAttempt func(*Auth)) (*cliproxyexecutor.StreamResult, error) {
+	capacityWait := capacityWaitFromContext(ctx)
 	if executor == nil {
 		return nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
 	}
@@ -1056,6 +1088,12 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				}
 			}
 			return nil, errIntercept
+		}
+		if !capacityWait.matchesRequestModel(execReq.Model) {
+			continue
+		}
+		if errBudget := capacityWait.checkDispatchBudget(ctx, routeModel); errBudget != nil {
+			return nil, errBudget
 		}
 		execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, execModel, executionModel != "")
 		if errCtx := execCtx.Err(); errCtx != nil {
@@ -1179,12 +1217,18 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			abandonAttempt(streamResult)
 			lockAntigravityRequestAfterUnauthorized(execCtx, provider, errStream)
 			if allowRetry && !ephemeralResult && errIntercept == nil {
-				alreadyTried := didRefreshOnUnauthorized
+				alreadyTried := didRefreshOnUnauthorized || capacityWait.refreshedOnRetry(auth.ID)
 				refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForRequest(newUpstreamAttemptContext(execCtx), auth, errStream, alreadyTried, execOpts.Headers)
 				if errRefresh != nil {
 					return nil, errRefresh
 				}
 				if okRefresh {
+					if capacityWait.repickAfterRefresh(auth.ID) {
+						return nil, errClaudeCapacityRefreshRepick
+					}
+					if errBudget := capacityWait.checkDispatchBudget(ctx, routeModel); errBudget != nil {
+						return nil, errBudget
+					}
 					preRefreshStreamErr = errStream
 					auth = refreshed
 					publishSelectedAuthMetadata(execOpts.Metadata, auth)
@@ -1237,7 +1281,18 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				result.CredentialScope = true
 			}
 			applyRequestScopedActionToResult(errStream, action, okAction, &result)
+			recordSubscriptionQuota(ctx, provider, auth.ID, errStream)
+			atCapacity := !okAction && capacityWait.record(execCtx, provider, execModel, execReq.Model, errStream, nil, &result)
 			m.recordExecutionResult(execCtx, result, auth, ephemeralResult)
+			if !okAction && quotaTracking(ctx) != nil && isSubscriptionQuotaError(provider, errStream) && m.subscriptionRetryEnabled(provider) {
+				return nil, errStream
+			}
+			if atCapacity {
+				return nil, &capacityRejection{errStream}
+			}
+			if capacityWait.active() {
+				return nil, errStream
+			}
 			errStream = annotateTrustedRetryAfterByHint(errStream)
 			if shouldWrapRequestScopedContinueError(provider, errStream, action, okAction) {
 				errStream = wrapRequestScopedContinueError(errStream)
@@ -1278,7 +1333,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 
 		var preRefreshBootstrapErr error
 		var preRefreshBootstrapHeaders http.Header
-		buffered, closed, bootstrapErr := readStreamBootstrap(attemptCtx, streamResult.Chunks)
+		buffered, closed, bootstrapErr := readStreamBootstrap(attemptCtx, streamResult.Chunks, capacityWait)
 		syncActiveAuth()
 		bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
 		if errCtx := execCtx.Err(); errCtx != nil {
@@ -1289,12 +1344,18 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			abandonAttempt(streamResult)
 			lockAntigravityRequestAfterUnauthorized(execCtx, provider, bootstrapErr)
 			if allowRetry && !ephemeralResult {
-				alreadyTried := didRefreshOnUnauthorized
+				alreadyTried := didRefreshOnUnauthorized || capacityWait.refreshedOnRetry(auth.ID)
 				refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForRequest(newUpstreamAttemptContext(execCtx), auth, bootstrapErr, alreadyTried, execOpts.Headers)
 				if errRefresh != nil {
 					return nil, errRefresh
 				}
 				if okRefresh {
+					if capacityWait.repickAfterRefresh(auth.ID) {
+						return nil, errClaudeCapacityRefreshRepick
+					}
+					if errBudget := capacityWait.checkDispatchBudget(ctx, routeModel); errBudget != nil {
+						return nil, errBudget
+					}
 					preRefreshBootstrapErr = bootstrapErr
 					preRefreshBootstrapHeaders = streamResult.Headers
 					auth = refreshed
@@ -1323,7 +1384,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 						streamResult = &cliproxyexecutor.StreamResult{}
 					} else {
 						streamResult = retryStream
-						buffered, closed, bootstrapErr = readStreamBootstrap(attemptCtx, streamResult.Chunks)
+						buffered, closed, bootstrapErr = readStreamBootstrap(attemptCtx, streamResult.Chunks, capacityWait)
 						syncActiveAuth()
 						bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
 						if errCtx := execCtx.Err(); errCtx != nil {
@@ -1358,7 +1419,22 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					syncPreferredUpstreamError(&upstreamErr, preRefreshStreamErr)
 				}
 			}
+			recordSubscriptionQuota(ctx, provider, auth.ID, bootstrapErr)
 			action, okAction := matchRequestScopedErrorAction(auth, bootstrapErr, m.requestScopedErrorConfig(execCtx))
+			if !okAction && (capacityWait != nil || quotaTracking(ctx) != nil) {
+				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Error: resultErrorFromError(bootstrapErr), Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq, RetryAfter: retryAfterFromError(bootstrapErr), CredentialScope: isCredentialScopedError(bootstrapErr)}
+				atCapacity := capacityWait.record(execCtx, provider, execModel, execReq.Model, bootstrapErr, streamResult.Headers, &result)
+				if atCapacity || (quotaTracking(ctx) != nil && isSubscriptionQuotaError(provider, bootstrapErr) && m.subscriptionRetryEnabled(provider)) {
+					m.recordExecutionResult(execCtx, result, auth, ephemeralResult)
+					if atCapacity {
+						if provider == "claude" {
+							bootstrapErr = withTrustedRetryAfter(bootstrapErr, result.RetryAfter)
+						}
+						return nil, &capacityRejection{bootstrapErr}
+					}
+					return nil, bootstrapErr
+				}
+			}
 			if okAction {
 				rerr := resultErrorFromError(bootstrapErr)
 				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
@@ -1391,6 +1467,9 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				bootstrapErr = newStreamBootstrapError(bootstrapErr, streamResult.Headers)
 				syncPreferredUpstreamError(&upstreamErr, bootstrapErr)
 				if isRequestTerminatedError(bootstrapErr) {
+					return nil, bootstrapErr
+				}
+				if capacityWait.active() {
 					return nil, bootstrapErr
 				}
 				lastErr = bootstrapErr

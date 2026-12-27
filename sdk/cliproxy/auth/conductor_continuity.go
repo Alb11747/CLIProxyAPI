@@ -157,6 +157,14 @@ func (m *Manager) snapshotSchedulerContinuity() PluginSchedulerContinuity {
 	return continuity
 }
 
+// retryRefusal looks up the plugin at the refusal, because it can be replaced while a request runs.
+func (m *Manager) retryRefusal(ctx context.Context, req pluginapi.SchedulerRefusalRequest) bool {
+	m.mu.RLock()
+	scheduler, ok := m.pluginScheduler.(PluginSchedulerRefusal)
+	m.mu.RUnlock()
+	return ok && scheduler.RetryRefusal(ctx, req)
+}
+
 type continuityOutcome int
 
 const (

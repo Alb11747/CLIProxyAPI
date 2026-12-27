@@ -30,6 +30,7 @@ type modelExecutionOptions struct {
 	Path                    string
 	CallerScope             string
 	AllowSpeechModel        bool
+	StartKeepAlive          func() func()
 	homeLocalExecutor       *homeLocalExecution
 }
 

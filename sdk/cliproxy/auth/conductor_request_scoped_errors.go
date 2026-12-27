@@ -14,6 +14,7 @@ import (
 	"github.com/MoeForge/moego/regexp"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 type requestScopedErrorConfigContextKey struct{}
@@ -48,6 +49,9 @@ const (
 	RequestScopedActionContinue            = "continue"
 	RequestScopedActionContinueAndCooldown = "continue-and-cooldown"
 )
+
+// IsSchedulerRejectionResponse reports a scheduler-supplied downstream response.
+func IsSchedulerRejectionResponse(err error) bool { return IsExplicitSchedulerRejection(err) }
 
 type requestStopError struct {
 	error
@@ -198,7 +202,7 @@ func newSchedulerRejectionError(code, message string, httpStatus, retryAfterSeco
 	if retryAfterSeconds < 0 {
 		retryAfterSeconds = 0
 	}
-	body := normalizeSchedulerRejectionBody(rawBody)
+	body := normalizeSchedulerRejectionBody(rawBody, code == pluginapi.ClaudeRouterHoldCode && httpStatus == http.StatusServiceUnavailable)
 	explicitHTTPStatus := httpStatus > 0
 	if !explicitHTTPStatus && retryAfterSeconds == 0 && len(body) == 0 {
 		return &Error{
@@ -222,7 +226,7 @@ func newSchedulerRejectionError(code, message string, httpStatus, retryAfterSeco
 	}
 }
 
-func normalizeSchedulerRejectionBody(raw json.RawMessage) []byte {
+func normalizeSchedulerRejectionBody(raw json.RawMessage, preserve bool) []byte {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
 		return nil
@@ -230,6 +234,12 @@ func normalizeSchedulerRejectionBody(raw json.RawMessage) []byte {
 	parsed := ojson.ParseBytes(trimmed)
 	if !parsed.IsObject() {
 		return nil
+	}
+	if preserve {
+		if !ojson.ValidBytes(raw) {
+			return nil
+		}
+		return bytes.Clone(raw)
 	}
 	var compact bytes.Buffer
 	if errCompact := json.Compact(&compact, trimmed); errCompact == nil {
@@ -298,6 +308,17 @@ func (e *schedulerRejectionError) SafeResponseHeaders() http.Header {
 		return nil
 	}
 	return safeRetryAfterHeader(*retryAfter)
+}
+
+// ClaudeRouterHoldBody recognizes only the host's private rejection type.
+// A provider can copy an error code, body or headers, but cannot mint it.
+func ClaudeRouterHoldBody(err error) ([]byte, bool) {
+	var rejection *schedulerRejectionError
+	if !errors.As(err, &rejection) || rejection == nil || !rejection.explicitHTTPStatus ||
+		rejection.StatusCode() != http.StatusServiceUnavailable || rejection.ErrorCode() != pluginapi.ClaudeRouterHoldCode {
+		return nil, false
+	}
+	return rejection.ResponseBody(), true
 }
 
 func (e *schedulerRejectionError) IsExplicitSchedulerRejection() bool {
@@ -632,7 +653,13 @@ func matchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Co
 	if _, rejected := errors.AsType[antigravityTargetRejectedError](err); rejected {
 		return "", false
 	}
-	return MatchRequestScopedErrorRules(extractRequestScopedErrorRules(auth, cfg), err)
+	action, matched := MatchRequestScopedErrorRules(extractRequestScopedErrorRules(auth, cfg), err)
+	if !matched && auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") && statusCodeFromError(err) == http.StatusGatewayTimeout {
+		// The gateway may have timed out after upstream accepted the request.
+		// Stop replay without rewriting its failure classification or Retry-After.
+		return codexGatewayStop, true
+	}
+	return action, matched
 }
 
 func applyRequestScopedActionToResult(err error, action string, okAction bool, result *Result) {
@@ -741,8 +768,11 @@ func wrapRequestScopedContinueError(err error) error {
 	return requestScopedContinueError{error: err}
 }
 
+// Internal only. Unlike configured stop actions this leaves credential feedback intact.
+const codexGatewayStop = "codex-gateway-stop"
+
 func isRequestScopedStop(action string, okAction bool) bool {
-	return okAction && (action == RequestScopedActionStop || action == RequestScopedActionStopAndCooldown)
+	return okAction && (action == codexGatewayStop || action == RequestScopedActionStop || action == RequestScopedActionStopAndCooldown)
 }
 
 func shouldWrapRequestScopedContinueError(provider string, err error, action string, okAction bool) bool {

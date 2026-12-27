@@ -1055,7 +1055,7 @@ func IsCodexClientUserAgent(userAgent string, extraUserAgents ...string) bool {
 	if ua == "" {
 		return false
 	}
-	if strings.Contains(ua, "codex-desktop") ||
+	if strings.HasPrefix(ua, "t3 code/") || strings.Contains(ua, "codex-desktop") ||
 		strings.Contains(ua, "codex desktop") ||
 		strings.Contains(ua, "codex-rs") ||
 		strings.Contains(ua, "codex_cli_rs") ||

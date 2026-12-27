@@ -1723,6 +1723,13 @@ func isQuotaSuspension(reason string) bool {
 	return strings.EqualFold(reason, "quota") || strings.EqualFold(reason, "credential_quota")
 }
 
+// SuspendReasonCodexCapacity hides a credential from scheduling while retaining
+// its configured model in client catalogs.
+const SuspendReasonCodexCapacity = "codex_model_capacity"
+
+// SuspendReasonClaudeCapacity retains native overloads in model catalogs.
+const SuspendReasonClaudeCapacity = "claude_model_capacity"
+
 func clientSuspensionActive(registration *ModelRegistration, clientID string, now time.Time) (string, time.Time, bool) {
 	if registration == nil || len(registration.SuspendedClients) == 0 {
 		return "", time.Time{}, false
@@ -1778,7 +1785,7 @@ func modelRegistrationAvailability(registration *ModelRegistration, now time.Tim
 	if registration.SuspendedClients != nil {
 		for clientID := range registration.SuspendedClients {
 			reason, deadline, active := clientSuspensionActive(registration, clientID, now)
-			if !active {
+			if !active || reason == SuspendReasonCodexCapacity || reason == SuspendReasonClaudeCapacity {
 				continue
 			}
 			if !deadline.IsZero() && (expiresAt.IsZero() || deadline.Before(expiresAt)) {
@@ -1981,7 +1988,7 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 						continue
 					}
 					reason, _, active := clientSuspensionActive(registration, clientID, now)
-					if !active {
+					if !active || reason == SuspendReasonCodexCapacity || reason == SuspendReasonClaudeCapacity {
 						continue
 					}
 					if recoveryAt, okRecovery := clientQuotaRecoveryAt(registration, clientID, registration.QuotaExceededClients[clientID]); okRecovery && now.Before(recoveryAt) {

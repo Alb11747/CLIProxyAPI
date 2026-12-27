@@ -1,8 +1,10 @@
 package handlers
 
 import (
+	"errors"
 	"maps"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -374,6 +376,35 @@ func (t *requestLifecycleTracker) complete(outcome pluginapi.RequestCompletionOu
 		completion.Outcome = outcome
 		completion.StatusCode = statusCode
 		completion.CompletedAt = time.Now()
+		// These reserved fields describe the final failure even if the selector
+		// failed before invoking a scheduler plugin. Never trust inbound metadata
+		// or copy arbitrary error text/headers into these diagnostics.
+		completion.Metadata = maps.Clone(completion.Metadata)
+		completion.Metadata = coreauth.SubscriptionQuotaMetadata(t.ctx, completion.Metadata, outcome == pluginapi.RequestCompletionSucceeded)
+		for _, key := range []string{"cliproxy_failure_code", "cliproxy_retry_after_seconds", "cliproxy_reset_at"} {
+			delete(completion.Metadata, key)
+		}
+		if outcome == pluginapi.RequestCompletionFailed || outcome == pluginapi.RequestCompletionRejected {
+			if completion.Metadata == nil {
+				completion.Metadata = make(map[string]any)
+			}
+			var cooldown interface{ IsModelCooldown() bool }
+			var authErr *coreauth.Error
+			if errors.As(err, &cooldown) && cooldown.IsModelCooldown() {
+				completion.Metadata["cliproxy_failure_code"] = "pool_cooldown"
+			} else if errors.As(err, &authErr) {
+				switch authErr.Code {
+				case "subscription_ended", "auth_not_found", "auth_unavailable", coreauth.ErrorCodeTransientTransport, coreauth.ErrorCodeConnectionLifecycle, coreauth.ErrorCodeForceCooldown:
+					completion.Metadata["cliproxy_failure_code"] = authErr.Code
+				}
+			}
+			if seconds, parseErr := strconv.ParseUint(coreauth.SafeResponseHeaders(err).Get("Retry-After"), 10, 32); parseErr == nil {
+				completion.Metadata["cliproxy_retry_after_seconds"] = seconds
+			}
+			if reset, parseErr := strconv.ParseInt(coreauth.ClaudeRateLimitHeaders(err).Get("Anthropic-Ratelimit-Unified-Reset"), 10, 64); parseErr == nil {
+				completion.Metadata["cliproxy_reset_at"] = time.Unix(reset, 0).UTC().Format(time.RFC3339)
+			}
+		}
 		if err != nil {
 			completion.Error = err.Error()
 		}

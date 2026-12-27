@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexfunding"
 	"io"
 	"maps"
 	"net/http"
@@ -472,10 +473,12 @@ func (m *Manager) withCodexClientRequest(ctx context.Context, isImage bool, chec
 }
 
 func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	ctx = cliproxyexecutor.WithSelectionAttemptTracker(ctx)
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
 	req, opts = cliproxysession.Enrich(req, opts)
+	opts.RetryRefusal = m.retryRefusal
 	ctx = m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers)
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
@@ -511,6 +514,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
 
+	ctx, capacityWait := m.withCapacityWait(ctx, normalized, opts.SourceFormat)
 	var lastErr error
 	var preferredUpstreamErr error
 	var selectionCooldownDeadline time.Time
@@ -549,6 +553,22 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
 			}
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
+		}
+		if wait, ok := m.capacityRetryDelay(capacityWait, ctx, retryModel, opts, errExec); ok {
+			if errWait := capacityWait.wait(ctx, retryModel, wait); errWait != nil {
+				return cliproxyexecutor.Response{}, errWait
+			}
+			attempt = -1
+			continue
+		}
+
+		if capacityWait.active() {
+			if IsCodexCapacityDeferred(errExec) {
+				return cliproxyexecutor.Response{}, errExec
+			}
+			lastErr = errExec
+			preferredUpstreamErr = nil
+			break
 		}
 		if isCredentialTerminatedError(errExec) {
 			if preferredUpstreamErr == nil {
@@ -640,6 +660,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		lastErrProvider := attemptProviderFromError(lastErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
+		lastErr = m.pooledCooldownAfterRateLimit(ctx, normalized, retryModel, opts, lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
 		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
 			if resp, ok, errCredits := m.tryAntigravityCreditsExecute(ctx, req, opts); errCredits != nil {
@@ -674,6 +695,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 
 // It supports multiple providers for the same model and round-robins the starting provider per model.
 func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	ctx = cliproxyexecutor.WithSelectionAttemptTracker(ctx)
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
@@ -757,6 +779,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		}
 		lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
+		lastErr = m.pooledCooldownAfterRateLimit(ctx, normalized, retryModel, opts, lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
 		lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		return cliproxyexecutor.Response{}, lastErr
@@ -767,6 +790,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 // ExecuteStream performs a streaming execution using the configured selector and executor.
 // It supports multiple providers for the same model and round-robins the starting provider per model.
 func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
+	ctx = cliproxyexecutor.WithSelectionAttemptTracker(ctx)
 	scope := m.beginInFlight("")
 	defer func() {
 		if scope != nil {
@@ -776,6 +800,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	}()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
 	req, opts = cliproxysession.Enrich(req, opts)
+	opts.RetryRefusal = m.retryRefusal
 	ctx = m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers)
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
@@ -809,6 +834,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
 
+	ctx, capacityWait := m.withCapacityWait(ctx, normalized, opts.SourceFormat)
 	var lastErr error
 	var preferredUpstreamErr error
 	var selectionCooldownDeadline time.Time
@@ -874,6 +900,22 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		}
 		if !m.HomeEnabled() {
 			observeSelectionCooldownDeadline(&selectionCooldownDeadline, errStream, time.Now())
+		}
+		if wait, ok := m.capacityRetryDelay(capacityWait, ctx, retryModel, opts, errStream); ok {
+			if errWait := capacityWait.wait(ctx, retryModel, wait); errWait != nil {
+				return nil, errWait
+			}
+			attempt = 0
+			continue
+		}
+
+		if capacityWait.active() {
+			if IsCodexCapacityDeferred(errStream) {
+				return nil, errStream
+			}
+			lastErr = errStream
+			preferredUpstreamErr = nil
+			break
 		}
 		upstreamAttempted := hasUpstreamExecutionAttempt(errStream)
 		if upstreamAttempted {
@@ -1015,6 +1057,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		}
 		lastErrProvider := attemptProviderFromError(lastErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
+		lastErr = m.pooledCooldownAfterRateLimit(ctx, normalized, retryModel, opts, lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
 		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
 			if result, ok, errCredits := m.tryAntigravityCreditsExecuteStream(ctx, req, opts); errCredits != nil {
@@ -1576,6 +1619,11 @@ func antigravityScrubbingExecutorForRequest(executor ProviderExecutor, opts clip
 
 // prepareRequestAfterAuth plans the upstream route before passing its format to the optional interceptor.
 func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, requestedModel string) (cliproxyexecutor.Request, cliproxyexecutor.Options, error) {
+	if codexfunding.Required() && provider == "codex" && auth != nil && (ctx == nil || ctx.Value(countRequestContextKey{}) != true) {
+		if _, err := codexfunding.Check(ctx, auth.ID); err != nil {
+			return req, opts, wrapRequestStopError(err)
+		}
+	}
 	scrubExec := antigravityScrubbingExecutorForRequest(executor, opts)
 	if errOwnership := verifyAntigravityRequestCredentialForExecutor(ctx, provider, scrubExec, auth, false); errOwnership != nil {
 		return req, opts, errOwnership
@@ -1930,6 +1978,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	if len(providers) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	capacityWait := capacityWaitFromContext(ctx)
 	routeModel := authSelectionModelFromOptions(opts, req.Model)
 	executionModel, restoreExecutionModel := executionModelForAuthSelection(opts, req.Model)
 	opts = ensureRequestedModelMetadata(opts, routeModel)
@@ -1967,8 +2016,16 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	lastAttemptedAuthID := ""
 	var lastErr error
 	var upstreamErr error
+	capacityWait.excludeCoolingAuths(tried)
+pickAuth:
 	for {
-		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
+		if errBudget := capacityWait.checkDispatchBudget(ctx, routeModel); errBudget != nil {
+			return cliproxyexecutor.Response{}, errBudget
+		}
+		if !capacityWait.active() && maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
+			if retry := quotaRetryFromContext(ctx); retry.cause != nil {
+				return cliproxyexecutor.Response{}, wrapRequestStopError(retry.cause)
+			}
 			if lastErr != nil {
 				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
 			}
@@ -1998,11 +2055,18 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
 		}
-		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
+		ctx = cliproxyexecutor.NextSelectionAttempt(ctx)
+		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, subscriptionRetryProviders(ctx, providers), routeModel, pickOpts, tried)
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
 		}
 		if errPick != nil {
+			if retry := quotaRetryFromContext(ctx); retry.cause != nil && ctx.Err() == nil {
+				return cliproxyexecutor.Response{}, wrapRequestStopError(retry.cause)
+			}
+			if capacityWait.active() {
+				return cliproxyexecutor.Response{}, errPick
+			}
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
 				return cliproxyexecutor.Response{}, roundPickFailureError(lastErr, upstreamErr, errPick)
 			}
@@ -2025,6 +2089,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		execCtx = m.newUpstreamAttemptContext(execCtx)
 
 		models, pooled, aliasResult, routing := m.preparedExecutionModelsWithAliasForRequest(execCtx, auth, routeModel, pickOpts.Headers)
+		models = capacityWait.filterModels(models)
 		if len(models) == 0 {
 			continue
 		}
@@ -2139,6 +2204,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				return cliproxyexecutor.Response{}, errIntercept
 			}
+			if !capacityWait.matchesRequestModel(execReq.Model) {
+				continue
+			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
 			var activeAuth atomic.Pointer[Auth]
 			activeAuth.Store(auth)
@@ -2164,6 +2232,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			var resp cliproxyexecutor.Response
 			errExec := errIntercept
 			if errExec == nil {
+				if errBudget := capacityWait.checkDispatchBudget(execCtx, routeModel); errBudget != nil {
+					return cliproxyexecutor.Response{}, errBudget
+				}
 				resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
 			}
 			syncActiveAuth()
@@ -2179,9 +2250,13 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					return cliproxyexecutor.Response{}, errCtx
 				}
 				refreshCtx := newUpstreamAttemptContext(execCtx)
-				if refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForRequest(refreshCtx, auth, errExec, didRefreshOnUnauthorized || errIntercept != nil, execOpts.Headers); errRefresh != nil {
+				if refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForRequest(refreshCtx, auth, errExec, didRefreshOnUnauthorized || errIntercept != nil || capacityWait.refreshedOnRetry(auth.ID), execOpts.Headers); errRefresh != nil {
 					return cliproxyexecutor.Response{}, errRefresh
 				} else if okRefresh {
+					if capacityWait.repickAfterRefresh(auth.ID) {
+						delete(tried, auth.ID)
+						continue pickAuth
+					}
 					preRefreshExecErr = errExec
 					auth = refreshed
 					activeAuth.Store(auth)
@@ -2189,6 +2264,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					didRefreshOnUnauthorized = true
 					execCtx = refreshExecCtx(withUpstreamAttemptProvider(m.newUpstreamAttemptContext(execCtx), provider))
 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+					if errBudget := capacityWait.checkDispatchBudget(execCtx, routeModel); errBudget != nil {
+						return cliproxyexecutor.Response{}, errBudget
+					}
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					attemptStart = startRetry
@@ -2235,6 +2313,8 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				action, okAction := matchRequestScopedErrorAction(auth, errExec, m.requestScopedErrorConfig(execCtx))
 				applyRequestScopedActionToResult(errExec, action, okAction, &result)
+				recordSubscriptionQuota(execCtx, provider, auth.ID, errExec)
+				atCapacity := !okAction && capacityWait.record(execCtx, provider, upstreamModel, execReq.Model, errExec, nil, &result)
 				if shouldWrapRequestScopedContinueError(provider, errExec, action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
@@ -2255,9 +2335,27 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				if isAntigravityTerminalPolicyStopError(provider, errExec) {
 					return cliproxyexecutor.Response{}, wrapRequestStopError(errExec)
 				}
+				if !okAction {
+					retryCtx, stop := m.beginSubscriptionRetry(ctx, provider, auth.ID, execOpts, errExec)
+					if stop != nil {
+						return cliproxyexecutor.Response{}, stop
+					}
+					if retryCtx != ctx {
+						ctx = retryCtx
+						lastErr = errExec
+						continue pickAuth
+					}
+				}
+				if atCapacity {
+					authErr = errExec
+					break
+				}
 				if okAction {
 					if isRequestScopedStop(action, okAction) {
 						return cliproxyexecutor.Response{}, wrapRequestStopError(errExec)
+					}
+					if capacityWait.active() {
+						return cliproxyexecutor.Response{}, errExec
 					}
 					authErr = errExec
 					if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
@@ -2265,7 +2363,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					}
 					continue
 				}
-				if isTerminalRequestStopErrorForProvider(provider, errExec) || isResponsesCompactRequestFaultError(execOpts, errExec) || (!isCredentialScopedError(errExec) && isRequestInvalidError(errExec)) {
+				if capacityWait.active() || isTerminalRequestStopErrorForProvider(provider, errExec) || isResponsesCompactRequestFaultError(execOpts, errExec) || (!isCredentialScopedError(errExec) && isRequestInvalidError(errExec)) {
 					return cliproxyexecutor.Response{}, errExec
 				}
 				authErr = errExec
@@ -2275,6 +2373,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				continue
 			}
 			m.MarkResult(execCtx, result)
+			if !resp.Incomplete {
+				recordSubscriptionReplacement(execCtx, provider, auth.ID)
+			}
 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 			rewriteForceMappedResponse(&resp, attemptAliasResult)
 			return resp, nil
@@ -2363,7 +2464,8 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
 		}
-		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
+		ctx = cliproxyexecutor.NextSelectionAttempt(ctx)
+		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, subscriptionRetryProviders(ctx, providers), routeModel, pickOpts, tried)
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
 		}
@@ -2672,6 +2774,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	if len(providers) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	capacityWait := capacityWaitFromContext(ctx)
 	routeModel := authSelectionModelFromOptions(opts, req.Model)
 	responseAlias := requestedModelAliasFromOptions(opts, routeModel)
 	executionModel, restoreExecutionModel := executionModelForAuthSelection(opts, req.Model)
@@ -2699,6 +2802,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			tried[authID] = struct{}{}
 		}
 	}
+	if retry := quotaRetryFromContext(ctx); retry.auth != "" {
+		tried[retry.auth] = struct{}{}
+	}
 	homeSameAuthRetries := make(map[string]int)
 	lastHomeAuthID := ""
 	homeSameAuthRetryPending := false
@@ -2707,9 +2813,16 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	var lastErr error
 	var upstreamErr error
 	var roundTiming homeRetryRoundTiming
+	capacityWait.excludeCoolingAuths(tried)
 	for {
+		if errBudget := capacityWait.checkDispatchBudget(ctx, routeModel); errBudget != nil {
+			return nil, errBudget
+		}
 		allowSameAuthRetry := homeMode && homeSameAuthRetryPending && lastHomeAuthID != "" && homeSameAuthRetries[lastHomeAuthID] == 0
-		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials && !allowSameAuthRetry {
+		if !capacityWait.active() && maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials && !allowSameAuthRetry {
+			if retry := quotaRetryFromContext(ctx); retry.cause != nil {
+				return nil, wrapRequestStopError(retry.cause)
+			}
 			if lastErr != nil {
 				preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
 				if homeMode && !isCredentialTerminatedError(preferredErr) {
@@ -2749,6 +2862,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		var executor ProviderExecutor
 		var provider string
 		var errPick error
+		ctx = cliproxyexecutor.NextSelectionAttempt(ctx)
 		if homeMode {
 			pickOpts = withHomeAffinityProvider(pickOpts, providers)
 			selection, errPick = m.pickHomeDispatchSelection(ctx, routeModel, pickOpts)
@@ -2758,12 +2872,18 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				provider = selection.Provider
 			}
 		} else {
-			auth, executor, provider, errPick = m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
+			auth, executor, provider, errPick = m.pickNextMixedWithLazyDiscovery(ctx, subscriptionRetryProviders(ctx, providers), routeModel, pickOpts, tried)
 			if errPick == nil {
 				updateInFlightScopeProvider(ctx, provider)
 			}
 		}
 		if errPick != nil {
+			if retry := quotaRetryFromContext(ctx); retry.cause != nil && ctx.Err() == nil {
+				return nil, wrapRequestStopError(retry.cause)
+			}
+			if capacityWait.active() {
+				return nil, errPick
+			}
 			preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
 			var homeCooldown *homeDispatchRetryAfterError
 			if homeMode && lastErr != nil && errors.As(errPick, &homeCooldown) && homeCooldown != nil {
@@ -2913,6 +3033,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		if selection == nil {
 			models = m.filterExecutionModelsForRequest(execCtx, auth, routeModel, models, pooled, pickOpts.Headers)
 		}
+		models = capacityWait.filterModels(models)
 		if selection != nil && aliasResult.ForceMapping && responseAlias != "" {
 			aliasResult.OriginalAlias = responseAlias
 		}
@@ -3138,6 +3259,31 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		}
 		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
 		if errStream != nil {
+			if errStream == errClaudeCapacityRefreshRepick {
+				delete(tried, auth.ID)
+				continue
+			}
+			if !homeMode {
+				_, hasAction := matchRequestScopedErrorAction(auth, errStream, m.requestScopedErrorConfig(execCtx))
+				if !hasAction {
+					retryCtx, stop := m.beginSubscriptionRetry(ctx, provider, auth.ID, execOpts, errStream)
+					if stop != nil {
+						return nil, stop
+					}
+					if retryCtx != ctx {
+						ctx = retryCtx
+						lastErr = errStream
+						continue
+					}
+				}
+				if capacityWait.active() {
+					if _, ok := errStream.(*capacityRejection); ok {
+						lastErr = errStream
+						continue
+					}
+					return nil, errStream
+				}
+			}
 			errStream = markAttemptProvider(errStream, provider)
 			if statusCodeFromError(errStream) == http.StatusPaymentRequired && auth != nil {
 				recordRequestRefusedAuth(ctx, auth.ID)

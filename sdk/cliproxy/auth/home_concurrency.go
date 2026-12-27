@@ -314,6 +314,11 @@ func SafeResponseHeaders(err error) http.Header {
 	if errors.As(err, &poolRetry) && poolRetry != nil {
 		return poolRetry.SafeResponseHeaders()
 	}
+	// A local pool deadline supersedes the final credential's retry hint.
+	var modelDeadline *modelCooldownError
+	if errors.As(err, &modelDeadline) && modelDeadline != nil {
+		return modelDeadline.SafeResponseHeaders()
+	}
 	var trusted *trustedRetryAfterError
 	if errors.As(err, &trusted) && trusted != nil {
 		return trusted.SafeResponseHeaders()
@@ -330,10 +335,7 @@ func SafeResponseHeaders(err error) http.Header {
 		}
 		return safeRetryAfterHeader(*retryAfter)
 	}
-	var modelCooldown *modelCooldownError
-	if errors.As(err, &modelCooldown) && modelCooldown != nil {
-		return modelCooldown.SafeResponseHeaders()
-	}
+
 	var unavailable *authUnavailableError
 	if errors.As(err, &unavailable) && unavailable != nil {
 		return unavailable.Headers()
@@ -345,6 +347,47 @@ func SafeResponseHeaders(err error) http.Header {
 		}
 	}
 	return nil
+}
+
+// ClaudeRateLimitHeaders exposes the pooled cooldown through Claude's native
+// rate-limit protocol. No representative claim is reported: the pool can be
+// blocked by different subscription windows on different accounts.
+func ClaudeRateLimitHeaders(err error) http.Header {
+	var cooldown *modelCooldownError
+	if !errors.As(err, &cooldown) || cooldown == nil {
+		return nil
+	}
+	resetSeconds := cooldown.resetAt.Unix()
+	if cooldown.resetAt.Nanosecond() > 0 {
+		resetSeconds++
+	}
+	return http.Header{
+		"Anthropic-Ratelimit-Unified-Status":         {"rejected"},
+		"Anthropic-Ratelimit-Unified-Reset":          {strconv.FormatInt(resetSeconds, 10)},
+		"Anthropic-Ratelimit-Unified-Overage-Status": {"rejected"},
+	}
+}
+
+// CodexRateLimitHeaders describes a pooled cooldown as one exhausted window.
+// Per-account secondary windows cannot describe when another account recovers.
+func CodexRateLimitHeaders(err error) http.Header {
+	var cooldown *modelCooldownError
+	if !errors.As(err, &cooldown) || cooldown == nil {
+		return nil
+	}
+	// Persisted cooldowns from older builds may describe capacity backoff as quota.
+	// Keep their routing deadline, but never synthesize quota from that error.
+	if cooldown.transientRateLimit {
+		return nil
+	}
+	resetSeconds := cooldown.resetAt.Unix()
+	if cooldown.resetAt.Nanosecond() > 0 {
+		resetSeconds++
+	}
+	return http.Header{
+		"X-Codex-Primary-Used-Percent": {"100"},
+		"X-Codex-Primary-Reset-At":     {strconv.FormatInt(resetSeconds, 10)},
+	}
 }
 
 func safeRetryAfterHeader(retryAfter time.Duration) http.Header {

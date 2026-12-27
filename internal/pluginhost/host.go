@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexfunding"
 	"io"
 	"os"
 	"path/filepath"
@@ -167,6 +168,8 @@ type Host struct {
 	usageDrainWaitHook func(pluginID string)
 	// usageBackpressureWaitHook, set by tests, runs when dispatchPluginUsageRecord blocks on a full pending queue.
 	usageBackpressureWaitHook func(pluginID string)
+	// schedulerRefusalTimeout, set by tests, replaces the constant of the same name.
+	schedulerRefusalTimeout time.Duration
 	// schedulerReloadWaitHook, set by tests, runs when PickAuth waits for an in-progress plugin reload.
 	schedulerReloadWaitHook func(pluginID string)
 }
@@ -259,6 +262,25 @@ func (h *Host) Snapshot() *Snapshot {
 	return emptySnapshot()
 }
 
+// FundingReady checks the active scheduler snapshot. A retired library
+// remaining in memory during drain cannot satisfy startup readiness.
+func (h *Host) FundingReady(cfg *config.Config) bool {
+	required := codexfunding.Required()
+	if cfg != nil && cfg.Plugins.Enabled {
+		item := cfg.Plugins.Configs[codexfunding.RouterID]
+		required = required || (item.Enabled != nil && *item.Enabled)
+	}
+	if !required {
+		return true
+	}
+	for _, r := range h.schedulerRecords() {
+		if r.id == codexfunding.RouterID && codexfunding.Compatible(r.id, r.plugin) {
+			return true
+		}
+	}
+	return false
+}
+
 // PluginLoaded reports whether a plugin is still active in the host runtime.
 func (h *Host) PluginLoaded(id string) bool {
 	if h == nil {
@@ -320,6 +342,10 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 	h.mu.Unlock()
 
 	if !rc.Enabled {
+		if codexfunding.Required() && h.PluginLoaded(codexfunding.RouterID) {
+			log.Error("pluginhost: refusing to disable required Codex funding scheduler")
+			return
+		}
 		h.detachUnselectedPlugins(ctx, nil)
 		h.mu.Lock()
 		h.managementRebuildSeq++
@@ -339,7 +365,12 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 		return
 	}
 	files = h.withLoadedPluginFallbacks(files, rc.Items, desiredVersions)
-	h.detachUnselectedPlugins(ctx, enabledPluginIDs(files, rc.Items))
+	enabled := enabledPluginIDs(files, rc.Items)
+	if _, ok := enabled[codexfunding.RouterID]; codexfunding.Required() && !ok {
+		log.Error("pluginhost: refusing to remove required Codex funding scheduler")
+		return
+	}
+	h.detachUnselectedPlugins(ctx, enabled)
 
 	records := make([]capabilityRecord, 0, len(files))
 	loadedFiles := make([]pluginFile, 0, len(files))
@@ -433,7 +464,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 				}
 				return
 			}
-			if loadResult.err != nil || (replaced != nil && !loadResult.initialized) {
+			if loadResult.err != nil || ((replaced != nil || file.ID == codexfunding.RouterID) && !loadResult.initialized) {
 				if replaced == nil {
 					h.cleanupPluginLoad(file.ID, request, loadResult.loaded)
 				} else {
@@ -1569,7 +1600,7 @@ func (h *Host) callRegisterWithOutcome(ctx context.Context, lp *loadedPlugin, it
 	h.mu.Lock()
 	lp.registered = true
 	h.mu.Unlock()
-	if !validPlugin(plugin) {
+	if !validPlugin(plugin) || !codexfunding.Compatible(lp.id, plugin) {
 		log.Warnf("pluginhost: plugin %s returned invalid metadata or no capabilities", lp.id)
 		return pluginapi.Plugin{}, false, true
 	}
@@ -1761,6 +1792,7 @@ func validPlugin(plugin pluginapi.Plugin) bool {
 		caps.FrontendAuthProvider != nil ||
 		caps.Scheduler != nil ||
 		caps.SchedulerContinuity != nil ||
+		caps.SchedulerRefusal != nil ||
 		caps.SessionBindingAdvisor != nil ||
 		caps.SessionBindingRestorer != nil ||
 		caps.ModelRouter != nil ||

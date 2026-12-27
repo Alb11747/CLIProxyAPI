@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -284,6 +285,54 @@ func TestWriteClaudeErrorResponse_IncludesRetryAfterForModelCooldownDefaultSetti
 	}
 	if got := recorder.Header().Get("Retry-After"); got != "20" {
 		t.Fatalf("Retry-After = %q, want 20", got)
+	}
+	message := ojson.GetBytes(recorder.Body.Bytes(), "error.message").String()
+	if !strings.Contains(message, "earliest reset at ") || !strings.Contains(message, "(in 20s)") {
+		t.Fatalf("Claude-visible message omits reset time: %q", message)
+	}
+	resetAt, err := time.Parse(time.RFC3339, ojson.Get(msg.Error.Error(), "error.reset_at").String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetSeconds, err := strconv.ParseInt(recorder.Header().Get("Anthropic-Ratelimit-Unified-Reset"), 10, 64)
+	if err != nil || resetSeconds < resetAt.Unix() || resetSeconds > resetAt.Unix()+1 {
+		t.Fatalf("native reset = %d (%v), want pooled reset rounded up from %d", resetSeconds, err, resetAt.Unix())
+	}
+	for _, name := range []string{"Anthropic-Ratelimit-Unified-Status", "Anthropic-Ratelimit-Unified-Overage-Status"} {
+		if got := recorder.Header().Get(name); got != "rejected" {
+			t.Fatalf("%s = %q, want rejected", name, got)
+		}
+	}
+}
+
+func TestClaudePooledResetOverridesLastAccountHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	handler := &ClaudeCodeAPIHandler{BaseAPIHandler: &handlers.BaseAPIHandler{
+		Cfg: &sdkconfig.SDKConfig{PassthroughHeaders: true},
+	}}
+	handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
+		StatusCode: http.StatusTooManyRequests,
+		Error:      coreauth.NewModelCooldownError("claude-opus-5-5", "", 20*time.Second),
+		Addon: http.Header{
+			"Retry-After":                                      {"999"},
+			"Anthropic-Ratelimit-Unified-Status":               {"allowed"},
+			"Anthropic-Ratelimit-Unified-Reset":                {"9999999999"},
+			"Anthropic-Ratelimit-Unified-Representative-Claim": {"seven_day"},
+			"Anthropic-Ratelimit-Unified-Overage-Reset":        {"9999999999"},
+		},
+	})
+	if got := recorder.Header().Get("Retry-After"); got != "20" {
+		t.Fatalf("Retry-After = %q, want pooled wait of 20", got)
+	}
+	if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "rejected" {
+		t.Fatalf("pooled status = %q, want rejected", got)
+	}
+	for _, name := range []string{"Anthropic-Ratelimit-Unified-Representative-Claim", "Anthropic-Ratelimit-Unified-Overage-Reset"} {
+		if got := recorder.Header().Get(name); got != "" {
+			t.Fatalf("last account metadata leaked through %s: %q", name, got)
+		}
 	}
 }
 

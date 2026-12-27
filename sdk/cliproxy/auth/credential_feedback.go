@@ -119,7 +119,7 @@ func ApplyCredentialFeedback(a *Auth, r Result, now time.Time, p CredentialResul
 		return out
 	}
 
-	effect := applyCredentialResult(context.Background(), a, r, r.Model, now, nil, p, rejectsAccessToken(r), func() uint64 { return 0 })
+	effect := applyCredentialResult(context.Background(), a, r, r.Model, now, nil, p, rejectsAccessToken(r), false, func() uint64 { return 0 })
 	out.CredentialScope = effect.credentialScope
 	out.RecheckRefresh = effect.recheckRefresh
 	state = existingModelState(a, r.Model)

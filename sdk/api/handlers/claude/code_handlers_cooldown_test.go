@@ -303,8 +303,9 @@ func TestClaudeCooldownMessagesRoute_PassthroughUnifiedRateLimitHeaders(t *testi
 				}
 
 				if !passthrough {
-					if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "" {
-						t.Fatalf("passthrough=false leaked Anthropic-Ratelimit-Unified-Status = %q", got)
+					// Pool status is synthesized locally even when account passthrough is disabled.
+					if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "rejected" {
+						t.Fatalf("passthrough=false missing local rejection, Anthropic-Ratelimit-Unified-Status = %q", got)
 					}
 					return
 				}

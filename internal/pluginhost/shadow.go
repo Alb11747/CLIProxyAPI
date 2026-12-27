@@ -341,6 +341,9 @@ func cachedOrHashPluginFile(path string) (int64, string, error) {
 }
 
 func shadowPluginBaseDir() string {
+	if base := strings.TrimSpace(os.Getenv("CLIPROXY_PLUGIN_SHADOW_DIR")); base != "" {
+		return base
+	}
 	return filepath.Join(os.TempDir(), "cliproxy-pluginhost")
 }
 

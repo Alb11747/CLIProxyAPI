@@ -879,3 +879,12 @@ func TestAcquireShadowPluginLoadWithDigestReturnsFullSHA256(t *testing.T) {
 		t.Fatalf("second digest = %q, want %q", secondDigest, wantDigest)
 	}
 }
+
+func TestConfiguredPluginShadowBase(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("CLIPROXY_PLUGIN_SHADOW_DIR", base)
+	dir, err := shadowPluginDir()
+	if err != nil || filepath.Dir(dir) != base {
+		t.Fatalf("shadow dir=%q err=%v", dir, err)
+	}
+}

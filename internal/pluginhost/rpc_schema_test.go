@@ -723,10 +723,14 @@ func TestRPCSchedulerPickUsesAdapter(t *testing.T) {
 	}
 
 	req := pluginapi.SchedulerPickRequest{
-		Provider:  "openai",
-		Providers: []string{"openai", "codex"},
-		Model:     "gpt-5.4",
-		Stream:    true,
+		RequestID:          "lifecycle-request",
+		Attempt:            2,
+		HostAffinityAuthID: "auth-1",
+		HostAffinityStatus: pluginapi.HostAffinityStatusBound,
+		Provider:           "openai",
+		Providers:          []string{"openai", "codex"},
+		Model:              "gpt-5.4",
+		Stream:             true,
 		Options: pluginapi.SchedulerOptions{
 			Headers: map[string][]string{"X-Test": {"one", "two"}},
 		},
@@ -758,7 +762,8 @@ func TestRPCSchedulerPickUsesAdapter(t *testing.T) {
 		t.Fatalf("scheduler pick calls = %d, want 1", pickCalls)
 	}
 	if gotReq.Provider != req.Provider || !reflect.DeepEqual(gotReq.Providers, req.Providers) ||
-		gotReq.Model != req.Model || gotReq.Stream != req.Stream {
+		gotReq.Model != req.Model || gotReq.Stream != req.Stream || gotReq.RequestID != req.RequestID ||
+		gotReq.Attempt != req.Attempt || gotReq.HostAffinityAuthID != req.HostAffinityAuthID || gotReq.HostAffinityStatus != req.HostAffinityStatus {
 		t.Fatalf("scheduler request main fields = %#v, want %#v", gotReq, req)
 	}
 	if !reflect.DeepEqual(gotReq.Options.Headers, req.Options.Headers) {

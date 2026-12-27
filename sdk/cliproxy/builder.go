@@ -6,6 +6,7 @@ package cliproxy
 import (
 	"context"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexfunding"
 
 	configaccess "github.com/router-for-me/CLIProxyAPI/v8/internal/access/config_access"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
@@ -295,6 +296,10 @@ func (b *Builder) Build() (*Service, error) {
 	}
 	if b.cfg != nil {
 		pluginHost.ApplyConfig(context.Background(), b.cfg)
+		if !pluginHost.FundingReady(b.cfg) {
+			pluginHost.ShutdownAll()
+			return nil, codexfunding.ErrDenied
+		}
 		pluginHost.RegisterFrontendAuthProviders()
 	}
 	accessManager.SetProviders(sdkaccess.RegisteredProviders())
@@ -330,6 +335,7 @@ func (b *Builder) Build() (*Service, error) {
 	}
 
 	service := &Service{
+		drainRequested:        make(chan struct{}, 1),
 		pluginInterceptorHost: b.pluginInterceptorHost,
 		cfg:                   b.cfg.CloneForRuntime(),
 		configPath:            b.configPath,
@@ -357,6 +363,7 @@ func (b *Builder) Build() (*Service, error) {
 		service.serverOptions = append(service.serverOptions, api.WithPluginInterceptorHost(b.pluginInterceptorHost))
 	}
 	service.serverOptions = append(service.serverOptions,
+		api.WithStandbyPromotion(service.promoteStandby),
 		api.WithPostAuthPersistHook(service.runtimeAuthSyncHook()),
 		api.WithPluginHost(pluginHost),
 		api.WithConfigReloadHook(func(_ context.Context, _ *config.Config) {

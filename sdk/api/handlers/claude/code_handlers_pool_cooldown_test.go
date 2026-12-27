@@ -146,7 +146,9 @@ func TestClaudeLastCredential429AppendsPoolResetTime(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
+			before := time.Now()
 			router.ServeHTTP(rec, req)
+			after := time.Now()
 
 			if rec.Code != http.StatusTooManyRequests {
 				t.Fatalf("status = %d, want 429; body=%s", rec.Code, rec.Body.String())
@@ -165,15 +167,16 @@ func TestClaudeLastCredential429AppendsPoolResetTime(t *testing.T) {
 				t.Fatalf("error.type = %q, want rate_limit_error", gotType)
 			}
 			wantDelay := (time.Duration(seconds) * time.Second).String()
-			wantMessage := "This request would exceed your account's monthly spend limit. Please try again later. (retry after " + wantDelay + ")"
-			if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); gotMsg != wantMessage {
+			wantMessage := "pooled reset datetime and delay " + wantDelay
+			assertPoolReset(t, ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(), before, after, shortHint)
+			if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); !strings.Contains(gotMsg, "earliest reset at ") || !strings.HasSuffix(gotMsg, "(retry after "+wantDelay+")") {
 				t.Fatalf("error.message = %q, want %q", gotMsg, wantMessage)
 			}
 		})
 	}
 }
 
-func TestClaudeLastCredential429PreservesUpstreamResetText(t *testing.T) {
+func TestClaudeLastCredential429ReportsPooledResetInsteadOfLastAccount(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	const model = "issue-8746-claude-route-model"
@@ -214,7 +217,9 @@ func TestClaudeLastCredential429PreservesUpstreamResetText(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
+	before := time.Now()
 	router.ServeHTTP(rec, req)
+	after := time.Now()
 
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want 429; body=%s", rec.Code, rec.Body.String())
@@ -224,8 +229,21 @@ func TestClaudeLastCredential429PreservesUpstreamResetText(t *testing.T) {
 		t.Fatalf("Retry-After = %q, want positive integer seconds", rec.Header().Get("Retry-After"))
 	}
 	wantDelay := (time.Duration(seconds) * time.Second).String()
-	wantMessage := "Rate limit reached. Quota will reset after 2h. (retry after " + wantDelay + ")"
-	if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); gotMsg != wantMessage {
+	assertPoolReset(t, ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(), before, after, backoffHint)
+	wantMessage := "pooled reset datetime and delay " + wantDelay
+	if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); !strings.Contains(gotMsg, "earliest reset at ") || !strings.HasSuffix(gotMsg, "(retry after "+wantDelay+")") {
 		t.Fatalf("error.message = %q, want %q", gotMsg, wantMessage)
 	}
+}
+
+// The upstream hint is relative to error receipt. Match only the exact local
+// timestamps possible during ServeHTTP, independently of the Retry-After header.
+func assertPoolReset(t *testing.T, message string, before, after time.Time, hint time.Duration) {
+	t.Helper()
+	for reset := before.Add(hint).Truncate(time.Second); !reset.After(after.Add(hint)); reset = reset.Add(time.Second) {
+		if strings.Contains(message, "; earliest reset at "+reset.Local().Format("2006-01-02 15:04:05 MST")+" (in ") {
+			return
+		}
+	}
+	t.Fatalf("expected earliest reset between %v and %v including zone, got %q", before.Add(hint), after.Add(hint), message)
 }

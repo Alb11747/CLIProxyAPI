@@ -2389,6 +2389,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	now := time.Now()
 	// A 401 condemns the access token, except one a -and-cooldown rule matched, an alternate/downscoped token 401, or a non-refreshable terminal 401.
 	rejectsToken := rejectsAccessToken(result)
+	// Query plugin state before taking the mutation locks. Standalone SDK
+	// users retain the upstream default cooldown.
+	scheduledTransient := !result.Success && isTransientCooldownStatus(statusCodeFromResult(result.Error)) && m.hasPluginScheduler()
 
 	releaseMutation := m.lockAuthMutation(result.AuthID)
 	defer releaseMutation()
@@ -2441,7 +2444,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
 		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
-		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
+		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, scheduledTransient, m.currentExecutionSeq)
 		scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
 		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
 		recheckRefresh = effect.recheckRefresh
@@ -2515,7 +2518,23 @@ func rejectsAccessToken(result Result) bool {
 	return !result.Success && (result.Error == nil || (result.Error.Code != ErrorCodeForceCooldown && result.Error.Code != ErrorCodeAlternateTokenUnauthorized && result.Error.Code != ErrorCodeTerminalUnauthorized && result.Error.Code != antigravityTerminalOAuthGrantCode)) && !shouldSkipCredentialCooldown(result.Error) && (statusCodeFromResult(result.Error) == http.StatusUnauthorized || isUnauthorizedError(result.Error))
 }
 
-func applyCredentialResult(ctx context.Context, auth *Auth, result Result, modelKey string, now time.Time, responseHeaders http.Header, policy CredentialResultPolicy, rejectsToken bool, currentSeq func() uint64) credentialResultEffect {
+// A local default timer is not evidence that a Codex credential is unusable.
+// Publishing it here removes even the sole bound account from every session's
+// scheduler input. Keep explicit policy, provider hints and hard failures.
+// An overloaded model keeps its timer too: it is what stops the capacity wait
+// from sending the same request again and again.
+func codexLocalTransient(auth *Auth, result Result, policy CredentialResultPolicy, rejectsToken bool) bool {
+	e := result.Error
+	return e != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") && policy.TransientErrorCooldownSeconds == 0 &&
+		isTransientCooldownStatus(statusCodeFromResult(e)) && !result.CredentialScope && !rejectsToken &&
+		(result.RetryAfter == nil || *result.RetryAfter <= 0) && !isForceCooldownError(e) &&
+		!isModelSupportResultError(e) && !isCloudflareChallengeResultError(e) &&
+		!isInvalidGrantResultError(e) && !isCreditBalanceTooLowResultError(e) &&
+		!isTOSViolationResultError(e) && !isTransientRateLimitResultError(e) &&
+		!isCodexCapacityFailure(e)
+}
+
+func applyCredentialResult(ctx context.Context, auth *Auth, result Result, modelKey string, now time.Time, responseHeaders http.Header, policy CredentialResultPolicy, rejectsToken, scheduledTransient bool, currentSeq func() uint64) credentialResultEffect {
 	var effect credentialResultEffect
 	result.Model = modelKey
 	if policy.FeedbackStale(auth, result, nil) {
@@ -2613,7 +2632,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		} else {
 			clearAuthStateOnSuccess(auth, now)
 		}
-	} else {
+	} else if !scheduledTransient || !codexLocalTransient(auth, result, policy, rejectsToken) {
 		if modelKey != "" {
 			if auth.Disabled || auth.Status == StatusDisabled {
 				// A disabled credential (operator action or terminal TOS) is
@@ -2710,14 +2729,19 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						state.NextRetryAfter = now.Add(30 * time.Minute)
 					}
 					ownModelNonQuotaDeadline = state.NextRetryAfter
-				} else if !result.CredentialScope && isTransientRateLimitResultError(result.Error) && statusCode == http.StatusTooManyRequests {
+				} else if !result.CredentialScope && ((isTransientRateLimitResultError(result.Error) && statusCode == http.StatusTooManyRequests) || isCodexTransientRateLimit(auth.Provider, result.Error) || (executorKeyFromAuth(auth) == "claude" && isCapacityFailure("claude", result.Error))) {
 					// Transient per-turn capacity rejection (issue 7017): cool
 					// only the reporting model until the provider retry hint.
 					// The credential quota is not exhausted, so no quota state
 					// is written and the quota exponential backoff never moves;
 					// a still-live genuine quota deadline is left untouched and
 					// keeps blocking through the generic retry branches below.
-					next := transientRateLimitRetryAfterWithPolicy(now, result.RetryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
+					hint := result.RetryAfter
+					if hint == nil && executorKeyFromAuth(auth) == "claude" && isCapacityFailure("claude", result.Error) {
+						delay := minClaudeCapacityRetryDelay
+						hint = &delay
+					}
+					next := transientRateLimitRetryAfterWithPolicy(now, hint, disableCooling, policy.TransientErrorCooldownSeconds)
 					ownModelNonQuotaDeadline = next
 					if isForceResult {
 						ownModelForceDeadline = next
@@ -5845,6 +5869,40 @@ func isRequestInvalidError(err error) bool {
 	return false
 }
 
+func authHasCodexTransientRateLimit(auth *Auth, model string) bool {
+	if auth == nil {
+		return false
+	}
+	// Credential quota propagation deliberately retains each model's older error.
+	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(time.Now()) {
+		return false
+	}
+	if state := existingModelState(auth, model); state != nil {
+		return isCodexTransientRateLimit(auth.Provider, state.LastError)
+	}
+	return isCodexTransientRateLimit(auth.Provider, auth.LastError)
+}
+
+func isCodexTransientRateLimit(provider string, err *Error) bool {
+	if provider != "codex" || err == nil || err.HTTPStatus != http.StatusTooManyRequests {
+		return false
+	}
+	codes := []string{err.Code, ojson.Get(err.Message, "error.code").String(), ojson.Get(err.Message, "error.type").String(), ojson.Get(err.Message, "code").String(), ojson.Get(err.Message, "type").String()}
+	for _, code := range codes {
+		if code == "usage_limit_reached" {
+			return false
+		}
+	}
+	for _, code := range codes {
+		switch code {
+		case "turn_rate_limit_exceeded", "rate_limit_exceeded", "rate_limit_error", "websocket_connection_limit_reached":
+			return true
+		}
+	}
+	message := strings.ToLower(err.Message)
+	return strings.Contains(message, "at capacity") || strings.Contains(message, "model_at_capacity") || strings.Contains(message, "model_is_at_capacity")
+}
+
 func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Duration, now time.Time, disableCooling bool) (time.Time, time.Time) {
 	return applyAuthFailureWithPolicy(auth, resultErr, retryAfter, now, disableCooling, int(transientErrorCooldownSeconds.Load()))
 }
@@ -5964,6 +6022,14 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 				auth.NextRetryAfter = now.Add(12 * time.Hour)
 			}
 		case 429:
+			if isCodexTransientRateLimit(auth.Provider, resultErr) {
+				if !auth.Quota.NextRecoverAt.After(now) {
+					applyCooldownFields(&auth.Quota, QuotaState{})
+				}
+				auth.NextRetryAfter = recoverableFailureRetryAfterWithHint(now, retryAfter, disableCooling)
+				auth.Unavailable = !auth.NextRetryAfter.IsZero()
+				break
+			}
 			auth.StatusMessage = "quota exhausted"
 			auth.Quota.Exceeded = true
 			auth.Quota.Reason = "quota"

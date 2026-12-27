@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -1093,8 +1094,13 @@ func (claudeEntitlementError) IsCredentialScoped() bool {
 
 type claudeRateLimitError struct {
 	statusErr
-	credentialScoped bool
-	headers          http.Header
+	credentialScoped  bool
+	subscriptionQuota bool
+	headers           http.Header
+}
+
+func (e claudeRateLimitError) IsSubscriptionQuota() bool {
+	return e.subscriptionQuota
 }
 
 // Headers returns a copy of the upstream anthropic-ratelimit-* response headers
@@ -1154,17 +1160,32 @@ func classifyClaudeUpstreamError(statusCode int, headers http.Header, body []byt
 }
 
 func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) error {
+	if clienterror.IsClaudeOverload(statusCode, string(body)) {
+		return statusErr{code: 529, msg: string(body), retryAfter: clienterror.ClaudeOverloadRetryAfter(headers, time.Now())}
+	}
+	return classifyClaudeQuotaOrOtherError(statusCode, headers, body, modelLevelCooling)
+}
+
+func (e *ClaudeExecutor) classifyUpstreamError(statusCode int, headers http.Header, body []byte) error {
+	if e.requestLogProvider != "" && e.requestLogProvider != "claude" {
+		return classifyClaudeQuotaOrOtherError(statusCode, headers, body, e.modelLevelCooling())
+	}
+	return classifyClaudeUpstreamErrorWithCooling(statusCode, headers, body, e.modelLevelCooling())
+}
+
+func classifyClaudeQuotaOrOtherError(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) error {
 	var retryAfter *time.Duration
 	if statusCode == http.StatusTooManyRequests || (statusCode >= 400 && statusCode < 600) {
 		retryAfter = helps.ParseClaudeRateLimitResetForError(headers, body, time.Now())
 	}
 	err := statusErr{code: statusCode, msg: string(body), retryAfter: retryAfter}
 	if statusCode == http.StatusTooManyRequests {
+		unifiedRejection := helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers)
 		if !modelLevelCooling && helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers) {
 			return &claudeRateLimitError{
 				statusErr:        err,
-				credentialScoped: true,
-				headers:          extractClaudeRateLimitHeaders(headers),
+				credentialScoped: true, subscriptionQuota: true,
+				headers: extractClaudeRateLimitHeaders(headers),
 			}
 		}
 		if claudeBodyIndicatesFastModeCredits(body) {
@@ -1173,11 +1194,22 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
 		// Ordinary model-level Claude 429 (not a unified 5h/7d rejection)
 		return &claudeRateLimitError{
 			statusErr:        err,
-			credentialScoped: false,
-			headers:          extractClaudeRateLimitHeaders(headers),
+			credentialScoped: false, subscriptionQuota: unifiedRejection || claudeSubscriptionQuotaBody(body),
+			headers: extractClaudeRateLimitHeaders(headers),
 		}
 	}
 	return err
+}
+
+func claudeSubscriptionQuotaBody(body []byte) bool {
+	if ojson.GetBytes(body, "error.type").String() != "rate_limit_error" {
+		return false
+	}
+	msg := strings.ToLower(ojson.GetBytes(body, "error.message").String())
+	return !claudeBodyIndicatesFastModeCredits(body) &&
+		(strings.Contains(msg, "5-hour") || strings.Contains(msg, "7-day") ||
+			strings.Contains(msg, "5h rate limit") || strings.Contains(msg, "7d rate limit") ||
+			strings.Contains(msg, "usage limit reached") || strings.Contains(msg, "hit your usage limit"))
 }
 
 // claudeBodyIndicatesFastModeCredits matches Anthropic's fast-mode entitlement

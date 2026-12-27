@@ -3,6 +3,7 @@ package openai
 import (
 	"bufio"
 	"context"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexfunding"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1623,13 +1624,19 @@ func TestResponsesWebsocketKeepAliveSuppressesQueuedTickAfterWaitEnds(t *testing
 }
 
 type wsPinnedFailoverQuotaExecutor struct {
+	funding bool
 	sseContinuityCodexExecutor
 	calls   atomic.Int32
 	authIDs []string
 	mu      sync.Mutex
 }
 
-func (e *wsPinnedFailoverQuotaExecutor) ExecuteStream(_ context.Context, auth *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+func (e *wsPinnedFailoverQuotaExecutor) ExecuteStream(ctx context.Context, auth *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	if e.funding {
+		if _, err := codexfunding.Consume(ctx, auth.ID); err != nil {
+			return nil, err
+		}
+	}
 	callNum := e.calls.Add(1)
 	e.mu.Lock()
 	if auth != nil {
@@ -1665,11 +1672,17 @@ func (e *wsPinnedFailoverQuotaExecutor) ExecuteStream(_ context.Context, auth *c
 func TestResponsesWebsocketFailoverInPlaceRespectsPreOutput429GateWithZeroBootstrapRetries(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	runCase := func(t *testing.T, disableCooling bool, retryLimit int, continuityDecision pluginapi.SchedulerContinuityDecision, wantContinuityCalls int32, wantExecCalls int32, wantTurn2Success bool) {
+	runCase := func(t *testing.T, disableCooling bool, retryLimit int, continuityDecision pluginapi.SchedulerContinuityDecision, wantContinuityCalls int32, wantExecCalls int32, wantTurn2Success bool, funded ...bool) {
 		t.Helper()
 		manager := coreauth.NewManager(nil, nil, nil)
 		manager.SetRetryConfig(retryLimit, 0, 0)
-		exec := &wsPinnedFailoverQuotaExecutor{}
+		strict := len(funded) > 0 && funded[0]
+		var headers http.Header
+		if strict {
+			t.Setenv("CLIPROXY_CODEX_FUNDING_REQUIRED", "1")
+			headers = http.Header{"X-T3-Allow-Credits": {"1"}}
+		}
+		exec := &wsPinnedFailoverQuotaExecutor{funding: strict}
 		manager.RegisterExecutor(exec)
 
 		var authMeta map[string]any
@@ -1689,7 +1702,22 @@ func TestResponsesWebsocketFailoverInPlaceRespectsPreOutput429GateWithZeroBootst
 		}
 
 		var continuityCalls atomic.Int32
+		var picks atomic.Int32
 		manager.SetPluginScheduler(&sseContinuityScheduler{
+			pickFn: func(_ context.Context, r pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+				if !strict || len(r.Candidates) == 0 {
+					return pluginapi.SchedulerPickResponse{}, false, nil
+				}
+				id := r.Candidates[0].ID
+				p := pluginapi.SchedulerPickResponse{Handled: true, AuthID: id, CodexFunding: "plan"}
+				// Re-entry would issue a fresh reservation on the second credential.
+				if picks.Add(1) > 1 {
+					p.CodexFunding = "credit"
+					p.CodexWindowID = "w"
+					p.CodexCreditReservation = &pluginapi.CodexCreditReservation{AuthID: id, RequestID: r.RequestID, Attempt: r.Attempt, Provider: "codex", WindowID: "w", ReservationID: r.CodexSendID, SendID: r.CodexSendID, ExpiresAtUnix: time.Now().Add(time.Minute).Unix()}
+				}
+				return p, true, nil
+			},
 			continuityFn: func(context.Context, pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error) {
 				continuityCalls.Add(1)
 				return pluginapi.SchedulerContinuityResponse{Decision: continuityDecision}, true, nil
@@ -1708,7 +1736,7 @@ func TestResponsesWebsocketFailoverInPlaceRespectsPreOutput429GateWithZeroBootst
 		defer server.Close()
 
 		wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
-		conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+		conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, headers)
 		if errDial != nil {
 			t.Fatalf("dial: %v", errDial)
 		}
@@ -1753,6 +1781,9 @@ func TestResponsesWebsocketFailoverInPlaceRespectsPreOutput429GateWithZeroBootst
 			}
 			break
 		}
+		if strict && picks.Load() != 2 {
+			t.Fatalf("charged turn allowed repick: %d picks", picks.Load())
+		}
 		if exec.calls.Load() != wantExecCalls {
 			t.Fatalf("exec calls = %d, want %d", exec.calls.Load(), wantExecCalls)
 		}
@@ -1761,6 +1792,9 @@ func TestResponsesWebsocketFailoverInPlaceRespectsPreOutput429GateWithZeroBootst
 		}
 	}
 
+	t.Run("CodexFunding charged HTTP turn blocks ready pinned failover", func(t *testing.T) {
+		runCase(t, false, 1, pluginapi.SchedulerContinuityReady, 0, 2, false, true)
+	})
 	t.Run("disable_cooling zero retry budget blocks failoverInPlace", func(t *testing.T) {
 		runCase(t, true, 0, pluginapi.SchedulerContinuityReady, 0, 2, false)
 	})

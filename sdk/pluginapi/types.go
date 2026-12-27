@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -106,9 +107,13 @@ type Capabilities struct {
 	// SchedulerPickCancel opts into receiving scheduler.pick.cancel push notifications
 	// when a request context is canceled while scheduler.pick is in flight (schema v11+).
 	SchedulerPickCancel bool
+	// SchedulerCodexFundingV1 promises explicit funding verdicts on every Codex selection.
+	SchedulerCodexFundingV1 bool
 	// SchedulerContinuity optionally evaluates bounded pre-admission continuity when
 	// eligible Codex credentials are waiting for quota recovery or after a pre-output 429.
 	SchedulerContinuity SchedulerContinuity
+	// SchedulerRefusal optionally answers a Claude 429 for the subscription before the host acts on it.
+	SchedulerRefusal SchedulerRefusal
 	// SessionBindingAdvisor optionally advises native session affinity when creating
 	// or replacing a session binding without taking over full scheduling or disabling
 	// host.affinity.lookup (schema v14+). It reuses the scheduler.pick RPC transport
@@ -797,8 +802,26 @@ type SchedulerPickCancelRequest struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// CodexCooldownsKey is host-only scheduler metadata keyed by blocked auth ID.
+// Values contain the route model, reason host_cooldown and RFC3339Nano retry_at.
+// A deadline permits rechecking only. It never proves quota recovery.
+const CodexCooldownsKey = "codex_host_cooldowns_v1"
+
 // SchedulerPickRequest describes the routing context offered to a scheduler plugin.
 type SchedulerPickRequest struct {
+	// CodexSendID is a host-issued one-use challenge for a single HTTP send.
+	CodexSendID string `json:"codex_send_id,omitempty"`
+	// RequestID is the host lifecycle ID shared with interception and completion.
+	// Empty means this path has no lifecycle ID; it is never a usage reporter ID.
+	RequestID string
+	// Attempt is the one-based credential-selection ordinal, or zero if unknown.
+	// Model fallbacks and transport retries within a selection share this ordinal.
+	Attempt int
+	// HostAffinityAuthID is the observed builtin binding, independent of eligibility.
+	HostAffinityAuthID string
+	// HostAffinityStatus is bound, unbound, ambiguous, or unsupported. This snapshot
+	// neither selects an auth nor refreshes, removes, or creates cache entries.
+	HostAffinityStatus string
 	// Plugin is the metadata of the plugin being executed.
 	Plugin Metadata
 	// Provider is the primary provider key requested by the route.
@@ -835,12 +858,36 @@ type SchedulerAuthCandidate struct {
 	Status string
 	// Attributes contains immutable routing and provider attributes.
 	Attributes map[string]string
-	// Metadata contains mutable host-managed auth metadata.
+	// Metadata contains mutable host-managed auth metadata. A true
+	// codex_capacity_cooling marks a candidate the host can retry once the
+	// model returns. Its codex_capacity_retry_at is an RFC3339 timestamp.
+	// Use these for strict bindings and to order waits when no account is ready.
 	Metadata map[string]any
 }
 
+// CodexCreditReservation is internal scheduler evidence, never client metadata.
+// The scheduler durably reserves before returning this one-send authorization.
+type CodexCreditReservation struct {
+	RequestID     string `json:"request_id"`
+	AuthID        string `json:"auth_id"`
+	Provider      string `json:"provider"`
+	WindowID      string `json:"window_id"`
+	SendID        string `json:"send_id"`
+	ReservationID string `json:"reservation_id"`
+	Attempt       int    `json:"attempt"`
+	ExpiresAtUnix int64  `json:"expires_at_unix"`
+}
+
+// ClaudeRouterHoldCode marks an explicit 503 for a cold Claude request
+// parked by quota-router-observe. It is not a generic retry policy.
+const ClaudeRouterHoldCode = "claude_router_hold"
+
 // SchedulerPickResponse returns a scheduler plugin routing decision.
 type SchedulerPickResponse struct {
+	// CodexFunding is an independent verdict ("plan" or "credit").
+	CodexFunding           string                  `json:"codex_funding,omitempty"`
+	CodexWindowID          string                  `json:"codex_window_id,omitempty"`
+	CodexCreditReservation *CodexCreditReservation `json:"codex_credit_reservation,omitempty"`
 	// AuthID identifies the selected auth record.
 	AuthID string
 	// DelegateBuiltin asks the host to use a named built-in scheduler.
@@ -866,37 +913,44 @@ type SchedulerPickResponse struct {
 	RejectBody json.RawMessage
 	// ExcludeCandidates optionally lists auth IDs to exclude for the current selection pass
 	// when the scheduler declines handling (Handled: false) or delegates to a built-in scheduler.
-	ExcludeCandidates []string
+	ExcludeCandidates    []string
+	SubscriptionFailover bool `json:"subscription_failover,omitempty"`
 }
 
 // UnmarshalJSON supports both Go struct field names and snake_case field names.
 func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	type rawResponse struct {
-		AuthID                     *string         `json:"AuthID"`
-		AltAuthID                  *string         `json:"auth_id"`
-		DelegateBuiltin            *string         `json:"DelegateBuiltin"`
-		AltDelegate                *string         `json:"delegate_builtin"`
-		Handled                    *bool           `json:"Handled"`
-		AltHandled                 *bool           `json:"handled"`
-		Reject                     *bool           `json:"Reject"`
-		AltReject                  *bool           `json:"reject"`
-		RejectReason               *string         `json:"RejectReason"`
-		AltRejectReason            *string         `json:"reject_reason"`
-		RejectCode                 *string         `json:"RejectCode"`
-		AltRejectCode              *string         `json:"reject_code"`
-		RejectHTTPStatus           *int            `json:"RejectHTTPStatus"`
-		AltRejectHTTPStatus        *int            `json:"reject_http_status"`
-		RejectRetryAfterSeconds    *int            `json:"RejectRetryAfterSeconds"`
-		AltRejectRetryAfterSeconds *int            `json:"reject_retry_after_seconds"`
-		RejectBody                 json.RawMessage `json:"RejectBody"`
-		AltRejectBody              json.RawMessage `json:"reject_body"`
-		ExcludeCandidates          json.RawMessage `json:"ExcludeCandidates"`
-		AltExcludeCandidates       json.RawMessage `json:"exclude_candidates"`
+		CodexFunding               string                  `json:"codex_funding,omitempty"`
+		CodexWindowID              string                  `json:"codex_window_id,omitempty"`
+		CodexCreditReservation     *CodexCreditReservation `json:"codex_credit_reservation,omitempty"`
+		AuthID                     *string                 `json:"AuthID"`
+		AltAuthID                  *string                 `json:"auth_id"`
+		DelegateBuiltin            *string                 `json:"DelegateBuiltin"`
+		AltDelegate                *string                 `json:"delegate_builtin"`
+		Handled                    *bool                   `json:"Handled"`
+		AltHandled                 *bool                   `json:"handled"`
+		Reject                     *bool                   `json:"Reject"`
+		AltReject                  *bool                   `json:"reject"`
+		RejectReason               *string                 `json:"RejectReason"`
+		AltRejectReason            *string                 `json:"reject_reason"`
+		RejectCode                 *string                 `json:"RejectCode"`
+		AltRejectCode              *string                 `json:"reject_code"`
+		RejectHTTPStatus           *int                    `json:"RejectHTTPStatus"`
+		AltRejectHTTPStatus        *int                    `json:"reject_http_status"`
+		RejectRetryAfterSeconds    *int                    `json:"RejectRetryAfterSeconds"`
+		AltRejectRetryAfterSeconds *int                    `json:"reject_retry_after_seconds"`
+		RejectBody                 json.RawMessage         `json:"RejectBody"`
+		AltRejectBody              json.RawMessage         `json:"reject_body"`
+		ExcludeCandidates          json.RawMessage         `json:"ExcludeCandidates"`
+		AltExcludeCandidates       json.RawMessage         `json:"exclude_candidates"`
+		SubscriptionFailover       bool                    `json:"subscription_failover"`
 	}
 	var raw rawResponse
 	if errUnmarshal := json.Unmarshal(data, &raw); errUnmarshal != nil {
 		return errUnmarshal
 	}
+	r.CodexFunding, r.CodexWindowID, r.CodexCreditReservation = raw.CodexFunding, raw.CodexWindowID, raw.CodexCreditReservation
+	r.SubscriptionFailover = raw.SubscriptionFailover
 	if raw.AuthID != nil {
 		r.AuthID = *raw.AuthID
 	} else if raw.AltAuthID != nil {
@@ -937,10 +991,13 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	} else if raw.AltRejectRetryAfterSeconds != nil {
 		r.RejectRetryAfterSeconds = *raw.AltRejectRetryAfterSeconds
 	}
+	// Preserve a possible hold object while decoding. Only the host knows
+	// which scheduler supplied it and can authorize the reserved code.
+	preserve := r.Handled && r.Reject && r.RejectHTTPStatus == http.StatusServiceUnavailable && strings.TrimSpace(r.RejectCode) == ClaudeRouterHoldCode
 	if len(raw.RejectBody) > 0 {
-		r.RejectBody = normalizeRejectBodyJSON(raw.RejectBody)
+		r.RejectBody = normalizeRejectBodyJSON(raw.RejectBody, preserve)
 	} else if len(raw.AltRejectBody) > 0 {
-		r.RejectBody = normalizeRejectBodyJSON(raw.AltRejectBody)
+		r.RejectBody = normalizeRejectBodyJSON(raw.AltRejectBody, preserve)
 	}
 	if len(raw.ExcludeCandidates) > 0 {
 		excluded, errExclude := parseExcludeCandidatesJSON(raw.ExcludeCandidates)
@@ -958,7 +1015,7 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func normalizeRejectBodyJSON(raw []byte) json.RawMessage {
+func normalizeRejectBodyJSON(raw []byte, preserve bool) json.RawMessage {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
 		return nil
@@ -966,6 +1023,12 @@ func normalizeRejectBodyJSON(raw []byte) json.RawMessage {
 	parsed := ojson.ParseBytes(trimmed)
 	if !parsed.IsObject() {
 		return nil
+	}
+	if preserve {
+		if !ojson.ValidBytes(raw) {
+			return nil
+		}
+		return bytes.Clone(raw)
 	}
 	var compact bytes.Buffer
 	if errCompact := json.Compact(&compact, trimmed); errCompact == nil {
@@ -1012,6 +1075,43 @@ const (
 // for Codex requests. Implementations must be nonblocking.
 type SchedulerContinuity interface {
 	Continuity(context.Context, SchedulerContinuityRequest) (SchedulerContinuityResponse, error)
+}
+
+// SchedulerRefusalAction selects what a request refused for the subscription gets.
+type SchedulerRefusalAction string
+
+const (
+	// SchedulerRefusalPass handles the 429 of the provider as if no plugin had been asked.
+	SchedulerRefusalPass SchedulerRefusalAction = "pass"
+	// SchedulerRefusalRetry answers the request with a 503 that has no Retry-After, puts no cooldown
+	// on the credential and tries no other one, so that the client soon repeats the request.
+	SchedulerRefusalRetry SchedulerRefusalAction = "503"
+)
+
+// SchedulerRefusal is asked when Claude refuses a request because a usage window of the
+// subscription is used up. The request waits for the answer, which must come within the
+// timeout of the host (15 seconds).
+type SchedulerRefusal interface {
+	Refusal(context.Context, SchedulerRefusalRequest) (SchedulerRefusalResponse, error)
+}
+
+// SchedulerRefusalRequest describes one refused request without credential documents.
+type SchedulerRefusalRequest struct {
+	// Provider identifies the auth provider.
+	Provider string `json:"provider"`
+	// AuthID identifies the auth record that was refused.
+	AuthID string `json:"auth_id"`
+	// RequestID is the lifecycle identifier, matching SchedulerPickRequest.
+	RequestID string `json:"request_id,omitempty"`
+	// Attempt is the credential-selection ordinal, matching SchedulerPickRequest.
+	Attempt int `json:"attempt,omitempty"`
+	// Headers holds only the rate-limit headers of the refusal.
+	Headers http.Header `json:"headers"`
+}
+
+// SchedulerRefusalResponse returns the action for one refused request.
+type SchedulerRefusalResponse struct {
+	Action SchedulerRefusalAction `json:"action"`
 }
 
 // SchedulerContinuityCandidate describes one model/request-eligible auth candidate
@@ -2213,6 +2313,12 @@ type ManagementResponse struct {
 
 // UsageRecord describes request usage and billing metadata.
 type UsageRecord struct {
+	// ExecutionRequestID is the host lifecycle ID shared with scheduler picks,
+	// interception and completion. Empty means unknown, distinct from RequestID.
+	ExecutionRequestID string
+	// Attempt is the credential-selection ordinal, matching SchedulerPickRequest.
+	// Internal model/transport retries can share it; zero means unknown.
+	Attempt int
 	// RequestID uniquely identifies this specific model execution instance (UUID v4).
 	RequestID string
 	// TraceID identifies the parent inbound HTTP request when available (8-character hex).
@@ -2277,6 +2383,13 @@ type UsageRecord struct {
 	Detail UsageDetail
 	// ResponseHeaders contains selected upstream response headers.
 	ResponseHeaders http.Header
+	// ResponseHeadersCapturedAt is when the host captured the initial upstream
+	// headers, not usage publication or upstream settlement time. Zero means unknown.
+	ResponseHeadersCapturedAt time.Time
+	// ResponseHeaderCapturedAt maps each current header key to its last capture
+	// time. WebSocket quota merges can differ from the initial capture time.
+	// Missing keys have unknown capture times.
+	ResponseHeaderCapturedAt map[string]time.Time
 }
 
 // UsageFailure describes an upstream or executor failure.
@@ -2301,13 +2414,16 @@ type UsageDetail struct {
 	CacheReadTokens int64
 	// CacheCreationTokens is the cache creation token count.
 	CacheCreationTokens int64
+	// CacheCreation5mTokens and CacheCreation1hTokens are explicitly reported
+	// Claude cache creation counts by TTL. Nil means unknown; zero is reported.
+	// Values are raw observations: consumers must validate nonnegative counts and
+	// consistency with CacheCreationTokens before pricing them. They are not
+	// additional tokens and must not be added to TotalTokens.
+	CacheCreation5mTokens *int64
+	CacheCreation1hTokens *int64
 	// TotalTokens is the total token count.
 	TotalTokens int64
 
-	// CacheCreation5mTokens is the optional 5-minute TTL cache creation token count.
-	CacheCreation5mTokens *int64
-	// CacheCreation1hTokens is the optional 1-hour TTL cache creation token count.
-	CacheCreation1hTokens *int64
 	// TextInputTokens is the optional text input token count.
 	TextInputTokens *int64
 	// ImageInputTokens is the optional image input token count.

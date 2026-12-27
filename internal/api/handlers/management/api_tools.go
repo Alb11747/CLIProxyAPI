@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -39,6 +40,7 @@ type apiCallRequest struct {
 	ProxyURL        string            `json:"proxy_url"`
 	Header          map[string]string `json:"header"`
 	Data            string            `json:"data"`
+	RefreshUsage    bool              `json:"refresh_usage"`
 }
 
 type apiCallResponse struct {
@@ -140,6 +142,12 @@ func (h *Handler) APICall(c *gin.Context) {
 	if reqHeaders == nil {
 		reqHeaders = map[string]string{}
 	}
+	subscriptionToken := false
+	for name, value := range reqHeaders {
+		if strings.EqualFold(name, "Authorization") && strings.TrimSpace(value) == "Bearer $TOKEN$" {
+			subscriptionToken = true
+		}
+	}
 
 	var hostOverride string
 	var token string
@@ -209,35 +217,89 @@ func (h *Handler) APICall(c *gin.Context) {
 	if hostOverride != "" {
 		req.Host = hostOverride
 	}
+	applyClaudeUsageUserAgent(req, auth, h.cfg)
 
 	httpClient := &http.Client{
 		Timeout: defaultAPICallTimeout,
 	}
 	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
 
-	resp, errDo := httpClient.Do(req)
-	if errDo != nil {
-		log.WithError(errDo).Debug("management APICall request failed")
-		c.JSON(http.StatusBadGateway, gin.H{"error": "request failed"})
-		return
+	refreshUsage := c.GetBool(ConfigV8ContextKey) && body.RefreshUsage && subscriptionToken && hostOverride == "" &&
+		req.Header.Get("Authorization") == "Bearer "+token && auth != nil && isUsageCheck(method, urlStr, body.Data)
+	cacheable := auth != nil && !refreshUsage && isUsageCheck(method, urlStr, body.Data)
+	if cacheable {
+		// A disconnected caller must not cancel the upstream read shared with
+		// other clients. The management client's timeout still bounds the load.
+		req = req.Clone(context.WithoutCancel(req.Context()))
 	}
-	defer func() {
-		if errClose := resp.Body.Close(); errClose != nil {
-			log.Errorf("response body close error: %v", errClose)
+	load := func() (apiCallResponse, error) {
+		resp, errDo := httpClient.Do(req)
+		if errDo != nil {
+			log.WithError(errDo).Debug("management APICall request failed")
+			return apiCallResponse{}, errors.New("request failed")
 		}
-	}()
-
-	respBody, errReadAll := io.ReadAll(resp.Body)
-	if errReadAll != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read response"})
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				log.Errorf("response body close error: %v", errClose)
+			}
+		}()
+		respBody, errReadAll := io.ReadAll(resp.Body)
+		if errReadAll != nil {
+			return apiCallResponse{}, errors.New("failed to read response")
+		}
+		if resp.StatusCode == http.StatusOK && isClaudeUsageRequest(req, auth) {
+			normalized, errNormalize := constrainClaudeSessionUsage(string(respBody))
+			if errNormalize != nil {
+				return apiCallResponse{}, errNormalize
+			}
+			if normalized != string(respBody) {
+				respBody = []byte(normalized)
+				resp.Header.Del("Content-Length")
+				resp.Header.Del("ETag")
+			}
+		}
+		if refreshUsage && resp.StatusCode == http.StatusOK && resp.Request != nil && resp.Request.URL.String() == req.URL.String() {
+			available := subscriptionUsageAvailable(auth.Provider, req.URL.String(), respBody)
+			if errRecover := h.authManager.RecoverSubscriptionQuota(c.Request.Context(), auth, available); errRecover != nil {
+				log.WithError(errRecover).Warn("could not persist recovered subscription cooldown")
+			}
+		}
+		return apiCallResponse{StatusCode: resp.StatusCode, Header: resp.Header, Body: string(respBody)}, nil
+	}
+	var response apiCallResponse
+	var errCall error
+	if cacheable {
+		// Include the resolved credentials and request options, but retain only a
+		// digest so neither account results nor tokens leak across cache keys.
+		globalProxy := ""
+		if h.cfg != nil {
+			globalProxy = h.cfg.ProxyURL
+		}
+		key := usageCheckKey(auth.ID, auth.ProxyURL, globalProxy, body, req.Header, req.Host)
+		response, errCall = h.usageChecks.get(c.Request.Context(), key, load)
+	} else {
+		response, errCall = load()
+	}
+	if errCall != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": errCall.Error()})
 		return
 	}
+	c.JSON(http.StatusOK, response)
+}
 
-	c.JSON(http.StatusOK, apiCallResponse{
-		StatusCode: resp.StatusCode,
-		Header:     resp.Header,
-		Body:       string(respBody),
-	})
+func applyClaudeUsageUserAgent(req *http.Request, auth *coreauth.Auth, cfg *config.Config) {
+	if !isClaudeUsageRequest(req, auth) || req.Header.Get("User-Agent") != "" {
+		return
+	}
+	// This endpoint accepts the usage client's claude-code identity; generic Go
+	// and inference claude-cli identities can receive persistent HTTP 429s.
+	req.Header.Set("User-Agent", "claude-code/"+helps.DefaultClaudeVersion(cfg))
+}
+
+func isClaudeUsageRequest(req *http.Request, auth *coreauth.Auth) bool {
+	return auth != nil && strings.EqualFold(auth.Provider, "claude") &&
+		req.Method == http.MethodGet && req.URL.String() == "https://api.anthropic.com/api/oauth/usage" &&
+		req.Body == nil && req.Host == req.URL.Host
 }
 
 func firstNonEmptyString(values ...*string) string {

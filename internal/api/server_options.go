@@ -28,11 +28,17 @@ type serverOptionConfig struct {
 	postAuthPersistHook   auth.PostAuthHook
 	pluginHost            *pluginhost.Host
 	configReloadHook      func(context.Context, *config.Config)
+	promoteStandby        func()
 	exampleAPIKeySafeMode bool
 }
 
 // ServerOption customises HTTP server construction.
 type ServerOption func(*serverOptionConfig)
+
+// WithStandbyPromotion binds management promotion to the service lifecycle.
+func WithStandbyPromotion(promote func()) ServerOption {
+	return func(cfg *serverOptionConfig) { cfg.promoteStandby = promote }
+}
 
 func defaultRequestLoggerFactory(cfg *config.Config, configPath string) logging.RequestLogger {
 	configDir := filepath.Dir(configPath)

@@ -452,3 +452,20 @@ func TestManager_MarkResult_CredentialScopeDoesNotInheritModelBackoffLevel(t *te
 		})
 	}
 }
+
+func TestDisabledModelProjectionOverridesEarlierCapacityFailure(t *testing.T) {
+	now := time.Now()
+	for _, disableModel := range []bool{true, false} {
+		auth := &Auth{ID: "disabled-projection", Provider: "codex", Disabled: !disableModel,
+			ModelStates: map[string]*ModelState{"model-a": {Unavailable: true, NextRetryAfter: now.Add(time.Minute),
+				LastError: &Error{HTTPStatus: 503, Message: "server overloaded"}}}}
+		if disableModel {
+			auth.ModelStates["model-a"].Status = StatusDisabled
+		}
+		var manager *Manager
+		projection := manager.clientModelProjectionForAuth(auth, "model-a", now)
+		if !projection.Suspended || projection.SuspendReason != "disabled" {
+			t.Fatalf("disabled model projected as temporary: %+v", projection)
+		}
+	}
+}

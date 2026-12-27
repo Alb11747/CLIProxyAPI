@@ -115,6 +115,8 @@ func defaultPluginInstanceConfigNode() *yaml.Node {
 
 // ClaudeConfig configures provider-wide Claude request behavior.
 type ClaudeConfig struct {
+	// WaitForModelCapacity retries native Claude overloads before useful output.
+	WaitForModelCapacity bool `yaml:"wait-for-model-capacity" json:"wait-for-model-capacity"`
 	// ModelLevelCooling scopes Claude quota cooldowns to the requested model
 	// rather than cooling down the entire credential across all sibling models.
 	ModelLevelCooling bool `yaml:"model-level-cooling" json:"model-level-cooling"`
@@ -428,6 +430,8 @@ func (c ResponseCompressionConfig) EffectiveMinBytes() int {
 
 // CodexConfig configures provider-wide Codex request behavior.
 type CodexConfig struct {
+	// WaitForModelCapacity retries confirmed pre-output Codex capacity failures until recovery or cancellation.
+	WaitForModelCapacity bool `yaml:"wait-for-model-capacity" json:"wait-for-model-capacity"`
 	// WebsocketCompression controls upstream and downstream permessage-deflate; unset means enabled.
 	WebsocketCompression *bool `yaml:"websocket-compression,omitempty" json:"websocket-compression,omitempty"`
 	// UpstreamRequestCompression enables zstd request bodies for the ChatGPT Codex backend.
@@ -436,6 +440,10 @@ type CodexConfig struct {
 	UpstreamRequestCompressionMinBytes int `yaml:"upstream-request-compression-min-bytes,omitempty" json:"upstream-request-compression-min-bytes,omitempty"`
 	// DisableCodexCloaking disables forcing the official Codex identity headers on HTTP/SSE and WebSocket requests.
 	DisableCodexCloaking bool `yaml:"disable-codex-cloaking" json:"disable-codex-cloaking"`
+	// ClientIdentity selects desktop masking or passthrough; empty retains legacy behavior.
+	ClientIdentity string `yaml:"client-identity,omitempty" json:"client-identity,omitempty"`
+	// IdentityHeaders defines the Desktop identity; empty values remove a header.
+	IdentityHeaders map[string]string `yaml:"identity-headers,omitempty" json:"identity-headers,omitempty"`
 	// StreamBootstrapBuffering holds back the frames that arrive before generation starts, none of
 	// which the client has seen anything from - the handshake (response.created, response.in_progress,
 	// the websocket metadata frames), keepalive heartbeats, and the *.added announcements of an item

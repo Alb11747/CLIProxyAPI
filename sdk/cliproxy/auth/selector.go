@@ -106,12 +106,16 @@ const (
 )
 
 type modelCooldownError struct {
-	model          string
-	resetIn        time.Duration
-	provider       string
-	cause          error
-	claudeCooldown bool
-	claudeSignals  map[string]string
+	singleAccount      bool
+	resetAt            time.Time
+	transientRateLimit bool
+	subscriptionEndsAt time.Time
+	model              string
+	resetIn            time.Duration
+	provider           string
+	cause              error
+	claudeCooldown     bool
+	claudeSignals      map[string]string
 }
 
 // NewModelCooldownError creates an error representing model-level cooldown.
@@ -132,6 +136,7 @@ func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Dur
 		resetIn = 0
 	}
 	return &modelCooldownError{
+		resetAt:        time.Now().Add(resetIn),
 		model:          model,
 		provider:       provider,
 		resetIn:        resetIn,
@@ -175,12 +180,19 @@ func (e *modelCooldownError) Error() string {
 	} else {
 		displayDuration = displayDuration.Round(time.Second)
 	}
+	// CLI clients display only message, so include the earliest reset there as
+	// well as in structured fields. Keep the timestamp fixed when rendered again.
+	message += fmt.Sprintf("; earliest reset at %s (in %s)", e.resetAt.Local().Format("2006-01-02 15:04:05 MST"), displayDuration)
+	if !e.subscriptionEndsAt.IsZero() {
+		message += fmt.Sprintf("; subscription ends at %s (quota does not renew)", e.subscriptionEndsAt.UTC().Format(time.RFC3339))
+	}
 	errorBody := map[string]any{
 		"code":          "model_cooldown",
 		"message":       message,
 		"model":         e.model,
 		"reset_time":    displayDuration.String(),
 		"reset_seconds": resetSeconds,
+		"reset_at":      e.resetAt.UTC().Format(time.RFC3339),
 	}
 	if e.provider != "" {
 		errorBody["provider"] = e.provider
@@ -408,12 +420,32 @@ func (e *modelCooldownError) SafeResponseHeaders() http.Header {
 
 func (e *modelCooldownError) Headers() http.Header {
 	headers := e.SafeResponseHeaders()
+	// Preserve non-quota response headers for passthrough. Per-account window
+	// and retry metadata cannot describe a pooled deadline.
+	if e != nil && e.cause != nil {
+		for name, values := range (&poolCooldownTerminalError{cause: e.cause}).Headers() {
+			if strings.EqualFold(name, "Retry-After") || strings.HasPrefix(strings.ToLower(name), "anthropic-ratelimit-") || IsCodexQuotaHeader(name) {
+				continue
+			}
+			if len(headers.Values(name)) == 0 {
+				headers[name] = slices.Clone(values)
+			}
+		}
+	}
 	if e != nil && e.claudeCooldown && e.resetIn > 0 {
 		e.appendClaudeUnifiedHeaders(headers)
 	}
 	return headers
 }
 
+func (e *modelCooldownError) PooledClaudeWindowHeaders() http.Header {
+	if e == nil || !e.singleAccount || len(e.claudeSignals) == 0 {
+		return nil
+	}
+	headers := make(http.Header)
+	e.appendClaudeUnifiedHeaders(headers)
+	return headers
+}
 func (e *modelCooldownError) appendClaudeUnifiedHeaders(headers http.Header) {
 	resetSeconds := e.resetSeconds()
 	if resetSeconds <= 0 {
@@ -930,6 +962,11 @@ func getAvailableAuthsWithPriorityMode(auths []*Auth, provider, model string, no
 }
 
 func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*Auth, provider, model string, now time.Time, allPriorities bool, clientHeaders ...http.Header) ([]*Auth, error) {
+	var err error
+	auths, err = subscriptionEligibleAuths(auths, now)
+	if err != nil {
+		return nil, err
+	}
 	if len(auths) == 0 {
 		return nil, &Error{Code: "auth_not_found", Message: "no auth candidates"}
 	}
@@ -948,7 +985,14 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 			claudeCooldown, claudeSignals := claudeCooldownMetadataForAuths(ctx, auths, func(*Auth) string {
 				return model
 			}, now, clientHeaders...)
-			return nil, newModelCooldownErrorForCandidates(model, providerForError, resetIn, nil, claudeCooldown, claudeSignals)
+			cooldown := newModelCooldownErrorForCandidates(model, providerForError, resetIn, nil, claudeCooldown, claudeSignals)
+			for _, candidate := range auths {
+				cooldown.transientRateLimit = cooldown.transientRateLimit || authHasCodexTransientRateLimit(candidate, model)
+			}
+			cooldown.singleAccount = len(auths) == 1
+			cooldown.resetAt = earliest
+			cooldown.subscriptionEndsAt = cooldownSubscriptionEnd(auths, earliest)
+			return nil, cooldown
 		}
 		var blockingReasons CredentialBlockingSummary
 		for _, candidate := range auths {
@@ -1216,6 +1260,20 @@ func isAuthBlockedForModelForRequest(ctx context.Context, auth *Auth, model stri
 }
 
 func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model string, now time.Time, ignoreTokenExpiry bool, clientHeaders ...http.Header) (bool, blockReason, time.Time) {
+	end := SubscriptionEnd(auth)
+	if !end.IsZero() && !end.After(now) {
+		return true, blockReasonDisabled, time.Time{}
+	}
+	blocked, reason, next := isAuthBlockedForModelWithoutSubscription(ctx, auth, model, now, ignoreTokenExpiry, clientHeaders...)
+	// A subscription ending is a recheck deadline, not evidence that its quota recovers.
+	// Preserve upstream state so removing the declaration restores the original cooldown.
+	if blocked && reason == blockReasonCooldown && !end.IsZero() && next.After(end) {
+		next = end
+	}
+	return blocked, reason, next
+}
+
+func isAuthBlockedForModelWithoutSubscription(ctx context.Context, auth *Auth, model string, now time.Time, ignoreTokenExpiry bool, clientHeaders ...http.Header) (bool, blockReason, time.Time) {
 	if auth == nil {
 		return true, blockReasonOther, time.Time{}
 	}
@@ -4233,7 +4291,7 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 			for _, cand := range candidates {
 				bounded := cliproxysession.BoundSessionIdentity(cand)
 				key := sessionAffinityCacheKey(candProvider, bounded, modelKey, "")
-				if authID, ok := s.cache.Get(key); ok && authID != "" && (authFilter == nil || authFilter(authID)) {
+				if authID, ok := s.cache.Peek(key); ok && authID != "" && (authFilter == nil || authFilter(authID)) {
 					foundAuths[authID] = struct{}{}
 				}
 			}
@@ -4242,7 +4300,7 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 
 	if !latestFound && s.matcher != nil {
 		for _, cand := range candidates {
-			if authIDs, ns, ok := s.matcher.LookupSession(cand); ok && len(authIDs) > 0 {
+			if authIDs, ns, ok := s.matcher.PeekSession(cand); ok && len(authIDs) > 0 {
 				nsProvider, nsModel, _, okParse := parseLCPNamespace(ns)
 				matchesNS := true
 				if okParse {

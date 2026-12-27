@@ -450,6 +450,20 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 		suspendUntil = time.Time{}
 	}
 
+	// Disabling an account or model overrides any older, temporary failure
+	// that would otherwise keep it visible in the catalog.
+	if auth.Disabled || auth.Status == StatusDisabled || (state != nil && state.Status == StatusDisabled) {
+		suspendReason = "disabled"
+	} else if isSuspended && state != nil && !hasLiveQuotaCooldown(auth, targetKey, now) {
+		provider := executorKeyFromAuth(auth)
+		if isCapacityFailure(provider, state.LastError) {
+			suspendReason = registry.SuspendReasonCodexCapacity
+			if provider == "claude" {
+				suspendReason = registry.SuspendReasonClaudeCapacity
+			}
+		}
+	}
+
 	return registry.ClientModelProjection{
 		ModelID:       targetModel,
 		Suspended:     isSuspended,
@@ -528,6 +542,10 @@ func (m *Manager) preparedExecutionModelsWithAliasForRequest(ctx context.Context
 }
 
 func (m *Manager) executionModelCandidatesWithAlias(auth *Auth, routeModel string) ([]string, bool, OAuthModelAliasResult, *apiKeyModelRoutingSnapshot) {
+	return m.resolveExecutionModels(auth, routeModel, true)
+}
+
+func (m *Manager) resolveExecutionModels(auth *Auth, routeModel string, rotatePool bool) ([]string, bool, OAuthModelAliasResult, *apiKeyModelRoutingSnapshot) {
 	routing := m.loadAPIKeyModelRouting()
 	if result, published := m.publishedModelExecutionAliasResult(auth, routeModel); published {
 		if result.UpstreamModel == "" {
@@ -550,7 +568,7 @@ func (m *Manager) executionModelCandidatesWithAlias(auth *Auth, routeModel strin
 	}
 	if len(candidates) == 0 {
 		if pool := resolveOpenAICompatUpstreamModelPool(routing.config, auth, upstreamModel); len(pool) > 0 {
-			if len(pool) == 1 {
+			if len(pool) == 1 || !rotatePool {
 				candidates = pool
 			} else {
 				offset := m.nextModelPoolOffset(auth, openAICompatModelPoolKey(auth, upstreamModel), len(pool))

@@ -27,6 +27,7 @@ func matchProvider(provider string, targets []string) (string, bool) {
 }
 
 func (w *Watcher) start(ctx context.Context) error {
+	// Keep the file watch for writes through symlink targets and single-file bind mounts.
 	w.watchMu.Lock()
 	if errAddConfig := w.watcher.Add(w.configPath); errAddConfig != nil {
 		w.watchMu.Unlock()
@@ -36,7 +37,6 @@ func (w *Watcher) start(ctx context.Context) error {
 	configInfo, _ := os.Stat(w.configPath)
 	configIsSymlink, configTarget := configSymlinkTarget(w.configPath)
 	log.Debugf("watching config file: %s", w.configPath)
-
 	authDir := w.currentAuthDir()
 	if errAddAuthDir := w.watcher.Add(authDir); errAddAuthDir != nil {
 		if errRemoveConfig := w.watcher.Remove(w.configPath); errRemoveConfig != nil {

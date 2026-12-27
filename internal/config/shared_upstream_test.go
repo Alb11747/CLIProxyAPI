@@ -184,3 +184,47 @@ func TestSharedUpstreamEmptyHistoricalContainers(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexWaitForModelCapacityUsesUpstreamConfig(t *testing.T) {
+	cfg, err := ParseConfigBytes([]byte("upstream:\n  codex:\n    wait-for-model-capacity: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Codex.WaitForModelCapacity {
+		t.Fatal("canonical upstream option did not reach runtime config")
+	}
+	cfg = cfg.CloneForRuntime().ForAPIKey()
+	if !cfg.Codex.WaitForModelCapacity {
+		t.Fatal("runtime API-key snapshot lost provider-wide capacity waiting")
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("upstream:\n  codex:\n    wait-for-model-capacity: false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveConfigPreserveComments(path, cfg, true); err != nil {
+		t.Fatal(err)
+	}
+	serialized, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(serialized, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if node := yamlPath(doc.Content[0], "upstream.codex.wait-for-model-capacity"); node == nil || node.Value != "true" {
+		t.Fatalf("canonical upstream option missing from saved config: %v", node)
+	}
+}
+
+func TestClaudeWaitForModelCapacityUsesUpstreamConfig(t *testing.T) {
+	cfg, err := ParseConfigBytes([]byte("upstream:\n  claude:\n    wait-for-model-capacity: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, runtime := range []*Config{cfg.CloneForRuntime(), cfg.CloneForRuntime().ForAPIKey()} {
+		if !runtime.Claude.WaitForModelCapacity || runtime.Codex.WaitForModelCapacity {
+			t.Fatal("Claude capacity opt-in did not stay scoped to Claude in the runtime config")
+		}
+	}
+}

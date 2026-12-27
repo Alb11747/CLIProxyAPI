@@ -177,7 +177,10 @@ func (h *ClaudeCodeAPIHandler) handleNonStreamingResponse(c *gin.Context, rawJSO
 	c.Header("Content-Type", "application/json")
 	alt := h.GetAlt(c)
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
-	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
+	if h.AuthManager.ClaudeCapacityEnabled() {
+		cliCtx = coreauth.WithClaudeCapacityKeepAlive(cliCtx)
+	}
+	stopKeepAlive := h.StartClaudeNonStreamingKeepAlive(c, cliCtx)
 
 	modelName := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "model").String())
 
@@ -241,6 +244,9 @@ func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON [
 	// Create a cancellable context for the backend client request
 	// This allows proper cleanup and cancellation of ongoing requests
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	if h.AuthManager.ClaudeCapacityEnabled() {
+		cliCtx = coreauth.WithClaudeCapacityKeepAlive(cliCtx)
+	}
 
 	setSSEHeaders := func() {
 		c.Header("Content-Type", "text/event-stream")
@@ -259,6 +265,9 @@ func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON [
 		committed = true
 	}
 	writeKeepAlive := func() bool {
+		if !coreauth.AllowClaudeCapacityKeepAlive(cliCtx) {
+			return true
+		}
 		commitSSE()
 		_, _ = c.Writer.Write([]byte(": keep-alive\n\n"))
 		flusher.Flush()
@@ -654,6 +663,32 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		errCause = msg.Error
 	}
 	status, statusOverridden := h.ResolveCooldownStatusCode(rawStatus, errCause)
+	// Apply after passthrough copying, before the first write. A keepalive
+	// may already have committed HTTP 200; never change an in-band error.
+	applyHoldRetryPolicy := func(body []byte) []byte {
+		if c.Writer.Written() || status != http.StatusServiceUnavailable {
+			return body
+		}
+		headers := c.Writer.Header()
+		const key = "X-Should-Retry"
+		if original, ok := coreauth.ClaudeRouterHoldBody(errCause); rawStatus == http.StatusServiceUnavailable && ok {
+			headers.Set(key, "false")
+			// The generic Claude projection retains type and message but drops
+			// the durable hold generation and waits carried by the router.
+			if len(original) > 0 {
+				return original
+			}
+			return body
+		}
+		// An upstream header alone must never turn a retryable 503 into a hold.
+		for _, v := range headers.Values(key) {
+			if strings.EqualFold(strings.TrimSpace(v), "false") {
+				headers.Del(key)
+				break
+			}
+		}
+		return body
+	}
 	if msg != nil && msg.DirectResponse && !statusOverridden {
 		for key, values := range handlers.FilterUpstreamHeaders(msg.Headers) {
 			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
@@ -673,6 +708,7 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 				body = markedBody
 			}
 		}
+		body = applyHoldRetryPolicy(body)
 		appendClaudeAPIResponse(c, body)
 		if !c.Writer.Written() && c.Writer.Header().Get("Content-Type") == "" {
 			c.Writer.Header().Set("Content-Type", "application/json")
@@ -717,11 +753,43 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 			writeHeaders(handlers.FilterUpstreamHeaders(msg.Headers), true)
 		}
 	}
+	if msg != nil && msg.Error != nil {
+		if values := coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After"); len(values) > 0 {
+			c.Writer.Header().Del("Retry-After")
+			for _, value := range values {
+				c.Writer.Header().Add("Retry-After", value)
+			}
+		}
+		if nativeHeaders := coreauth.ClaudeRateLimitHeaders(msg.Error); len(nativeHeaders) > 0 {
+			// Preserve the host's trusted window signals only when passthrough is
+			// enabled. Never let last-account signals replace a pooled deadline.
+			if handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
+				var local interface{ PooledClaudeWindowHeaders() http.Header }
+				if errors.As(msg.Error, &local) {
+					for name, values := range local.PooledClaudeWindowHeaders() {
+						nativeHeaders[name] = values
+					}
+				}
+			}
+			// The last attempted account cannot describe when the pool recovers.
+			for key := range c.Writer.Header() {
+				if strings.HasPrefix(strings.ToLower(key), "anthropic-ratelimit-unified-") {
+					c.Writer.Header().Del(key)
+				}
+			}
+			for key, values := range nativeHeaders {
+				for _, value := range values {
+					c.Writer.Header().Add(key, value)
+				}
+			}
+		}
+	}
 
 	body, err := json.Marshal(h.toClaudeErrorWithResolvedStatus(msg, rawStatus, status, statusOverridden, retryAfter))
 	if err != nil {
 		body = []byte(`{"type":"error","error":{"type":"api_error","message":"Internal Server Error"}}`)
 	}
+	body = applyHoldRetryPolicy(body)
 	appendClaudeAPIResponse(c, body)
 	if !c.Writer.Written() {
 		c.Writer.Header().Set("Content-Type", "application/json")

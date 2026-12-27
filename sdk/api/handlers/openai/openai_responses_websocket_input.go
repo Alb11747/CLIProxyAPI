@@ -150,7 +150,11 @@ func (s *responsesLocalInterrupt) takeClaimed() []byte {
 // readResponsesWebsocketInput is the only downstream reader. Interrupts are
 // handled immediately so they are not queued behind an active response.
 // The bounded queue backpressures clients instead of retaining unlimited input.
-func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCauseFunc, conn *websocket.Conn, interrupt func([]byte) error, local *responsesLocalInterrupt, writer *responsesWebsocketWriter, timeline websocketTimelineAppender, epoch *atomic.Uint64, clientDisconnected *atomic.Bool) (<-chan cliproxyexecutor.WebsocketInput, <-chan struct{}) {
+func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCauseFunc, conn *websocket.Conn, interrupt func([]byte) error, local *responsesLocalInterrupt, writer *responsesWebsocketWriter, timeline websocketTimelineAppender, epoch *atomic.Uint64, clientDisconnected *atomic.Bool, drains ...<-chan struct{}) (<-chan cliproxyexecutor.WebsocketInput, <-chan struct{}) {
+	var drain <-chan struct{}
+	if len(drains) > 0 {
+		drain = drains[0]
+	}
 	input := make(chan cliproxyexecutor.WebsocketInput, 16)
 	done := make(chan struct{})
 	go func() {
@@ -195,6 +199,11 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCause
 					}
 					continue
 				}
+			}
+			select {
+			case <-drain:
+				continue
+			default:
 			}
 			message := cliproxyexecutor.WebsocketInput{Payload: payload, Epoch: msgEpoch}
 			select {

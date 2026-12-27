@@ -716,6 +716,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 	cooldownCount := 0
 	unauthorizedCount := 0
 	earliest := time.Time{}
+	transientRateLimit := false
 
 	var latestModelTime time.Time
 	var latestModelAuthID string
@@ -741,6 +742,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 			continue
 		}
 		localTotal, localCooldownCount, localUnauthorizedCount, localEarliest := shard.availabilitySummaryLocked(predicate)
+		transientRateLimit = transientRateLimit || shard.hasCodexTransientRateLimitLocked(predicate)
 		total += localTotal
 		cooldownCount += localCooldownCount
 		unauthorizedCount += localUnauthorizedCount
@@ -796,7 +798,11 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 		if allClaude {
 			claudeSignals = earliestClaudeSignals
 		}
-		return newModelCooldownErrorForCandidates(model, "", resetIn, lastCandidateErr, allClaude, claudeSignals)
+		cooldown := newModelCooldownErrorForCandidates(model, "", resetIn, lastCandidateErr, allClaude, claudeSignals)
+		cooldown.singleAccount = total == 1
+		cooldown.resetAt = earliest
+		cooldown.transientRateLimit = transientRateLimit
+		return cooldown
 	}
 	if unauthorizedCount == total {
 		terminalCause := latestAuthErr
@@ -1620,7 +1626,11 @@ func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicat
 			resetIn = 0
 		}
 		claudeCooldown, _, _, claudeSignals := m.claudeCooldownSummaryLocked(provider, model, now, predicate)
-		return newModelCooldownErrorForCandidates(model, providerForError, resetIn, lastCandidateErr, claudeCooldown, claudeSignals)
+		cooldown := newModelCooldownErrorForCandidates(model, providerForError, resetIn, lastCandidateErr, claudeCooldown, claudeSignals)
+		cooldown.singleAccount = total == 1
+		cooldown.resetAt = earliest
+		cooldown.transientRateLimit = m.hasCodexTransientRateLimitLocked(predicate)
+		return cooldown
 	}
 	if unauthorizedCount == total {
 		terminalCause := authErr
@@ -1731,6 +1741,15 @@ func (m *modelScheduler) candidateErrorsLocked(model string, predicate func(*sch
 	}
 
 	return modelErr, modelTime, modelAuthID, authErr, authTime, authAuthID
+}
+
+func (m *modelScheduler) hasCodexTransientRateLimitLocked(predicate func(*scheduledAuth) bool) bool {
+	for _, entry := range m.entries {
+		if entry != nil && (predicate == nil || predicate(entry)) && authHasCodexTransientRateLimit(entry.auth, m.modelKey) {
+			return true
+		}
+	}
+	return false
 }
 
 // availabilitySummaryLocked summarizes total candidates, cooldown count, and earliest retry time.

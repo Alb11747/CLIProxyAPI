@@ -49,6 +49,7 @@ func isRemoteCatalogSource(source string) bool {
 // Cancellation saves work; the generation check also protects against readers
 // that finish after cancellation (including local file reads).
 type catalogUpdater struct {
+	refreshed       chan struct{}
 	mu              sync.Mutex
 	source          string
 	proxyURL        string
@@ -71,11 +72,11 @@ func (u *catalogUpdater) fetchCatalog(ctx context.Context, source string) ([]byt
 	return data, source, err
 }
 
-func (u *catalogUpdater) configure(ctx context.Context, source string) {
-	u.configureWithProxy(ctx, source, "")
+func (u *catalogUpdater) configure(ctx context.Context, source string) <-chan struct{} {
+	return u.configureWithProxy(ctx, source, "")
 }
 
-func (u *catalogUpdater) configureWithProxy(ctx context.Context, source, proxyURL string) {
+func (u *catalogUpdater) configureWithProxy(ctx context.Context, source, proxyURL string) <-chan struct{} {
 	proxyKey := ""
 	if isRemoteCatalogSource(source) {
 		proxyKey = strings.TrimSpace(proxyURL)
@@ -83,7 +84,7 @@ func (u *catalogUpdater) configureWithProxy(ctx context.Context, source, proxyUR
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.cancel != nil && u.source == source && u.proxyURL == proxyKey && u.parentDone == ctx.Done() && u.ctx.Err() == nil {
-		return
+		return u.refreshed
 	}
 	if u.cancel != nil {
 		u.cancel()
@@ -96,8 +97,11 @@ func (u *catalogUpdater) configureWithProxy(ctx context.Context, source, proxyUR
 	u.cancel = cancel
 	u.ctx = refreshCtx
 	u.parentDone = ctx.Done()
+	refreshed := make(chan struct{})
+	u.refreshed = refreshed
 	if source == "disabled" {
-		return
+		close(refreshed)
+		return refreshed
 	}
 	generation := u.generation
 	fetchCtx := refreshCtx
@@ -106,6 +110,7 @@ func (u *catalogUpdater) configureWithProxy(ctx context.Context, source, proxyUR
 	}
 	go func() {
 		u.refresh(fetchCtx, source, generation)
+		close(refreshed)
 		if source == embeddedCatalogSource {
 			return
 		}
@@ -120,6 +125,7 @@ func (u *catalogUpdater) configureWithProxy(ctx context.Context, source, proxyUR
 			}
 		}
 	}()
+	return refreshed
 }
 
 // CatalogSourceStatus reports the outcome of refreshing a single model catalog.
@@ -391,6 +397,7 @@ func publishCatalogBytes(data []byte) ([]string, error) {
 	if errValidate := validateModelsCatalog(&parsed); errValidate != nil {
 		return nil, errValidate
 	}
+	normalizeCodexDisplayNames(&parsed)
 	modelsCatalogStore.mu.Lock()
 	old := modelsCatalogStore.data
 	if len(parsed.Meta) == 0 && old != nil {
@@ -501,13 +508,13 @@ func SetLocalModelCatalogs(local bool) {
 }
 
 // StartModelCatalogUpdaters binds process-wide readers to the service lifetime.
-func StartModelCatalogUpdaters(ctx context.Context, sources CatalogSources, home bool) {
-	StartModelCatalogUpdatersWithProxyProvider(ctx, sources, home, nil)
+func StartModelCatalogUpdaters(ctx context.Context, sources CatalogSources, home bool) <-chan struct{} {
+	return StartModelCatalogUpdatersWithProxyProvider(ctx, sources, home, nil)
 }
 
 // StartModelCatalogUpdatersWithProxyProvider binds process-wide readers to the
 // service lifetime and resolves the current proxy URL dynamically on each fetch.
-func StartModelCatalogUpdatersWithProxyProvider(ctx context.Context, sources CatalogSources, home bool, proxyProvider func() string) {
+func StartModelCatalogUpdatersWithProxyProvider(ctx context.Context, sources CatalogSources, home bool, proxyProvider func() string) <-chan struct{} {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -522,7 +529,7 @@ func StartModelCatalogUpdatersWithProxyProvider(ctx context.Context, sources Cat
 	catalogRuntime.home = home
 	catalogRuntime.proxyProvider = proxyProvider
 	catalogRuntime.proxyProviderSeq++
-	configureCatalogs(ctx, sources, catalogRuntime.local, home, resolvedProxy)
+	return configureCatalogs(ctx, sources, catalogRuntime.local, home, resolvedProxy)
 }
 
 // UpdateModelCatalogSources updates an already-started process policy on reload.
@@ -659,16 +666,27 @@ func RefreshModelCatalogsWithPolicyAndProxy(ctx context.Context, fallbackSources
 	return result, errors.Join(errGeneral, errCodex, errDevin, errClaude)
 }
 
-func configureCatalogs(ctx context.Context, sources CatalogSources, local, home bool, proxyURL string) {
+func configureCatalogs(ctx context.Context, sources CatalogSources, local, home bool, proxyURL string) <-chan struct{} {
+	refreshed := make(chan struct{})
 	if errValidate := sources.Validate(); errValidate != nil {
 		log.WithError(errValidate).Warn("invalid catalog sources")
-		return
+		close(refreshed)
+		return refreshed
 	}
 	sources = effectiveCatalogSources(sources, local, home)
-	generalCatalogUpdater.configureWithProxy(ctx, sources.Catalog, proxyURL)
-	codexCatalogUpdater.configureWithProxy(ctx, sources.CodexCatalog, proxyURL)
-	devinCatalogUpdater.configureWithProxy(ctx, sources.DevinCatalog, proxyURL)
-	claudeProfileUpdater.configureWithProxy(ctx, sources.ClaudeProfile, proxyURL)
+	updaters := []<-chan struct{}{
+		generalCatalogUpdater.configureWithProxy(ctx, sources.Catalog, proxyURL),
+		codexCatalogUpdater.configureWithProxy(ctx, sources.CodexCatalog, proxyURL),
+		devinCatalogUpdater.configureWithProxy(ctx, sources.DevinCatalog, proxyURL),
+		claudeProfileUpdater.configureWithProxy(ctx, sources.ClaudeProfile, proxyURL),
+	}
+	go func() {
+		for _, updater := range updaters {
+			<-updater
+		}
+		close(refreshed)
+	}()
+	return refreshed
 }
 
 func effectiveCatalogSources(sources CatalogSources, local, home bool) CatalogSources {

@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +14,91 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
+
+func TestSubscriptionEndEffectiveCooldown(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Second)
+	end, reset := now.Add(time.Hour), now.Add(4*time.Hour)
+	for _, managerPath := range []bool{false, true} {
+		t.Run(map[bool]string{false: "selector", true: "manager"}[managerPath], func(t *testing.T) {
+			auth := &Auth{ID: "active", Provider: "claude", Metadata: map[string]any{"quota_router_subscription_ends_at": end.Format(time.RFC3339)}, Unavailable: true, NextRetryAfter: reset, Quota: QuotaState{Exceeded: true, NextRecoverAt: reset}}
+			expired := &Auth{ID: "expired", Provider: "claude", Metadata: map[string]any{"quota_router_subscription_ends_at": now.Add(-time.Hour).Format(time.RFC3339)}}
+			read := func(auths []*Auth, at time.Time) error {
+				if managerPath {
+					_, err := (&Manager{}).availableAuthsForRouteModel(auths, "claude", "opus", at)
+					return err
+				}
+				_, err := getAvailableAuths(auths, "claude", "opus", at)
+				return err
+			}
+			var cooldown *modelCooldownError
+			if err := read([]*Auth{expired, auth}, now); !errors.As(err, &cooldown) || !cooldown.resetAt.Equal(end) || !strings.Contains(err.Error(), "subscription ends") {
+				t.Fatalf("effective cooldown = %v, want subscription deadline %v", err, end)
+			}
+			if !auth.NextRetryAfter.Equal(reset) || !auth.Quota.NextRecoverAt.Equal(reset) {
+				t.Fatal("subscription display changed the upstream quota state")
+			}
+			if got := ClaudeRateLimitHeaders(cooldown).Get("Anthropic-Ratelimit-Unified-Reset"); got != fmt.Sprint(end.Unix()) {
+				t.Fatalf("Claude reset header = %q, want %d", got, end.Unix())
+			}
+			var ended *Error
+			if err := read([]*Auth{expired, auth}, end); !errors.As(err, &ended) || ended.Code != "subscription_ended" || ended.HTTPStatus != http.StatusForbidden {
+				t.Fatalf("expired pool = %v, want permanent subscription error", err)
+			}
+			for _, declaration := range []any{nil, "invalid", reset.Add(time.Hour).Format(time.RFC3339)} {
+				auth.Metadata["quota_router_subscription_ends_at"] = declaration
+				if err := read([]*Auth{auth}, now); !errors.As(err, &cooldown) || !cooldown.resetAt.Equal(reset) {
+					t.Fatalf("non-clamping declaration %v changed quota deadline: %v", declaration, err)
+				}
+			}
+			auth.Metadata["quota_router_subscription_ends_at"] = end.Format(time.RFC3339)
+			// Another model has no quota cooldown, even with the same subscription deadline.
+			auth.ModelStates = map[string]*ModelState{"other": {Status: StatusActive}}
+			if err := read([]*Auth{auth}, now); err != nil {
+				t.Fatalf("unrelated model was blocked: %v", err)
+			}
+		})
+	}
+}
+
+func TestSubscriptionEndManagerSelection(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		t.Run(fmt.Sprint(mixed), func(t *testing.T) {
+			provider, model := "subscription-test", "subscription-opus"
+			manager := NewManager(nil, nil, nil)
+			manager.RegisterExecutor(&retryTerminalPriorityExecutor{identifier: provider})
+			end := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+			reset := end.Add(time.Hour)
+			auth := &Auth{ID: "subscription-active", Provider: provider, Metadata: map[string]any{"quota_router_subscription_ends_at": end.Format(time.RFC3339)}, ModelStates: map[string]*ModelState{model: {Unavailable: true, NextRetryAfter: reset, Quota: QuotaState{Exceeded: true, NextRecoverAt: reset}}}}
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, provider, []*registry.ModelInfo{{ID: model}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+			if _, err := manager.Register(context.Background(), auth); err != nil {
+				t.Fatal(err)
+			}
+			pick := func() error {
+				if mixed {
+					_, _, _, err := manager.pickNextMixed(context.Background(), []string{provider}, model, cliproxyexecutor.Options{}, nil)
+					return err
+				}
+				_, _, err := manager.pickNext(context.Background(), provider, model, cliproxyexecutor.Options{}, nil)
+				return err
+			}
+			var cooldown *modelCooldownError
+			if err := pick(); !errors.As(err, &cooldown) || !cooldown.resetAt.Equal(end) {
+				t.Fatalf("selection cooldown = %v, want declared end %v", err, end)
+			}
+			// An updated declaration must be checked on the next selection, not cached as ready.
+			auth.Metadata["quota_router_subscription_ends_at"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
+			if _, err := manager.Update(context.Background(), auth); err != nil {
+				t.Fatal(err)
+			}
+			var ended *Error
+			if err := pick(); !errors.As(err, &ended) || ended.HTTPStatus != http.StatusForbidden {
+				t.Fatalf("selection after end = %v, want permanent subscription failure", err)
+			}
+		})
+	}
+}
 
 func TestBuiltInSelectorCooldownErrorPreservesRouteModel(t *testing.T) {
 	t.Parallel()

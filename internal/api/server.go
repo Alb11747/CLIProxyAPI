@@ -58,6 +58,7 @@ type Server struct {
 	// handlers contains the API handlers for processing requests.
 	handlers         *handlers.BaseAPIHandler
 	codexLiveHandler *codexlive.Handler
+	responsesHandler *openai.OpenAIResponsesAPIHandler
 	museCodeHandler  *musecode.Handler
 	tunnelHub        *wstunnel.Hub
 
@@ -120,6 +121,18 @@ type Server struct {
 
 	exampleAPIKeySafeModeEnabled bool
 	exampleAPIKeySafeModeActive  atomic.Bool
+
+	// startupModels, when set, is closed once startup model registration completes.
+	// API requests wait for it so a restart does not reject valid models.
+	startupModels <-chan struct{}
+}
+
+// HoldAPIRequestsUntil makes API requests wait, for at most startupModelsWait, until ready
+// is closed. Until the service has registered models for its stored auths, routing would
+// reject valid models with a non-retryable model_not_found and model lists would be empty.
+// It must be called before Start.
+func (s *Server) HoldAPIRequestsUntil(ready <-chan struct{}) {
+	s.startupModels = ready
 }
 
 // NewServer creates and initializes a new API server instance.
@@ -255,6 +268,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	s.mgmtV8 = managementv8.NewHandler(authManager)
 	s.mgmt.SetPluginHost(optionState.pluginHost)
 	s.mgmt.SetConfigReloadHook(optionState.configReloadHook)
+	s.mgmt.SetStandbyPromotion(optionState.promoteStandby)
 	if optionState.localPassword != "" {
 		s.mgmt.SetLocalPassword(optionState.localPassword)
 	}

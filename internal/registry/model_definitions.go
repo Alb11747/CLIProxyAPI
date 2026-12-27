@@ -45,6 +45,29 @@ type staticModelsJSON struct {
 	GoogleUltra []*ModelInfo `json:"google-ultra"`
 }
 
+// normalizeCodexDisplayNames replaces legacy catalog defaults with the names
+// advertised by Codex. Apply on ingestion so remote refreshes and static lookups
+// agree, while preserving custom names and model IDs.
+func normalizeCodexDisplayNames(data *staticModelsJSON) {
+	defaults := map[string][2]string{
+		"gpt-6.1-sol":   {"GPT 6.1 Sol", "GPT-6.1-Sol"},
+		"gpt-6-astra":   {"GPT 6.0 Astra", "GPT-6-Astra"},
+		"gpt-6-sol":     {"GPT 6.0 Sol", "GPT-6-Sol"},
+		"gpt-6-luna":    {"GPT 6.0 Luna", "GPT-6-Luna"},
+		"gpt-5.6-sol":   {"GPT 5.6 Sol", "GPT-5.6-Sol"},
+		"gpt-5.6-terra": {"GPT 5.6 Terra", "GPT-5.6-Terra"},
+		"gpt-5.6-luna":  {"GPT 5.6 Luna", "GPT-5.6-Luna"},
+		"gpt-5.5":       {"GPT 5.5", "GPT-5.5"},
+	}
+	for _, models := range [][]*ModelInfo{data.CodexFree, data.CodexTeam, data.CodexPlus, data.CodexPro} {
+		for _, model := range models {
+			if names, ok := defaults[model.ID]; ok && model.DisplayName == names[0] {
+				model.DisplayName = names[1]
+			}
+		}
+	}
+}
+
 // GetClaudeModels returns the standard Claude model definitions.
 func GetClaudeModels() []*ModelInfo {
 	return cloneModelInfos(getModels().Claude)

@@ -46,6 +46,26 @@ var corsExposedResponseHeaders = []string{
 
 var corsExposedResponseHeadersJoined = strings.Join(corsExposedResponseHeaders, ", ")
 
+// startupModelsWait bounds how long an API request waits for startup model registration,
+// which normally finishes within a second of the listener opening.
+const startupModelsWait = 30 * time.Second
+
+// holdUntilStartupModels runs next once startup model registration has completed, so it
+// wraps the authentication middleware of every API route but not management or health routes.
+func (s *Server) holdUntilStartupModels(next gin.HandlerFunc) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if s.startupModels != nil {
+			select {
+			case <-s.startupModels:
+			case <-c.Request.Context().Done():
+			case <-time.After(startupModelsWait):
+				log.Warnf("startup model registration still running after %s; serving %s anyway", startupModelsWait, c.Request.URL.Path)
+			}
+		}
+		next(c)
+	}
+}
+
 // corsAllowedRequestHeaders lists the request headers browser clients may
 // send to the API. The Fetch standard treats Authorization as a CORS
 // non-wildcard request-header name, so it must be named explicitly: a

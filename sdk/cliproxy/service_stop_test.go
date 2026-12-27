@@ -4,15 +4,164 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
+
+// The manager subscribes to its parent when it starts a refresh loop, and
+// unsubscribes when StopAutoRefresh cancels it.
+type refreshSubscriptionContext struct {
+	context.Context
+	done   chan struct{}
+	starts atomic.Int32
+	stops  atomic.Int32
+}
+
+func (c *refreshSubscriptionContext) Done() <-chan struct{} { return c.done }
+func (c *refreshSubscriptionContext) AfterFunc(func()) func() bool {
+	c.starts.Add(1)
+	return func() bool { c.stops.Add(1); return true }
+}
+
+func TestServiceStandbyPromotesAutoRefreshOnce(t *testing.T) {
+	t.Setenv("CLIPROXY_STANDBY", "1")
+	cfg := &config.Config{AuthDir: t.TempDir()}
+	cfg.RemoteManagement.SecretKey = "configured-key"
+	svc, err := NewBuilder().WithConfig(cfg).WithConfigPath(filepath.Join(t.TempDir(), "config.yaml")).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Shutdown(context.Background())
+	parent := &refreshSubscriptionContext{Context: context.Background(), done: make(chan struct{})}
+	svc.initializeAutoRefresh(parent)
+	svc.applyWatcherConfigUpdate(cfg)
+	if n := parent.starts.Load(); n != 0 {
+		t.Fatalf("standby started %d refresh loops", n)
+	}
+	svc.server = api.NewServer(cfg, svc.coreManager, nil, "", api.WithLocalManagementPassword("test-password"), api.WithStandbyPromotion(svc.promoteStandby))
+	for _, route := range []string{"/v0/management/standby/promote", "/v8/management/server/standby/promote"} {
+		for _, authorized := range []bool{false, true, true} {
+			startsBefore := parent.starts.Load()
+			req := httptest.NewRequest(http.MethodPost, route, nil)
+			req.RemoteAddr = "127.0.0.1:1234"
+			want := http.StatusUnauthorized
+			if authorized {
+				req.Header.Set("Authorization", "Bearer test-password")
+				want = http.StatusOK
+			}
+			resp := httptest.NewRecorder()
+			svc.server.Handler().ServeHTTP(resp, req)
+			if resp.Code != want {
+				t.Fatalf("promote status = %d, want %d: %s", resp.Code, want, resp.Body.String())
+			}
+			if !authorized && parent.starts.Load() != startsBefore {
+				t.Fatal("unauthorized promotion started auto-refresh")
+			}
+		}
+	}
+	svc.applyWatcherConfigUpdate(cfg)
+	if n := parent.starts.Load(); n != 1 {
+		t.Fatalf("promotion and reload started %d refresh loops, want 1", n)
+	}
+	if err := svc.stopRefreshAndWatchers(); err != nil {
+		t.Fatal(err)
+	}
+	svc.promoteStandby()
+	if parent.stops.Load() != 1 || parent.starts.Load() != 1 {
+		t.Fatal("promotion restarted refresh after drain")
+	}
+}
+
+func TestServiceDrainStopsRefreshAndWatchersBeforeWaiting(t *testing.T) {
+	t.Setenv("CLIPROXY_STANDBY", "0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Host: "127.0.0.1", Port: port, AuthDir: t.TempDir()}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	selector := &trackingStoppableSelector{}
+	watcherStopped := make(chan struct{})
+	ready := make(chan struct{})
+	release := make(chan struct{})
+	svc, err := NewBuilder().WithConfig(cfg).WithConfigPath(path).
+		WithCoreAuthManager(coreauth.NewManager(nil, selector, nil)).
+		WithServerOptions(api.WithRouterConfigurator(func(engine *gin.Engine, _ *handlers.BaseAPIHandler, _ *config.Config) {
+			engine.GET("/drain-stream", func(c *gin.Context) {
+				c.String(http.StatusOK, "first")
+				c.Writer.Flush()
+				<-release
+				_, _ = io.WriteString(c.Writer, "last")
+			})
+		})).WithWatcherFactory(func(_, _ string, _ func(*config.Config)) (*WatcherWrapper, error) {
+		var watcherCtx context.Context
+		return &WatcherWrapper{
+			start: func(ctx context.Context) error { watcherCtx = ctx; close(ready); return nil },
+			stop: func() error {
+				if !selector.stopped {
+					t.Error("auto-refresh not stopped before watcher shutdown")
+				}
+				if watcherCtx.Err() == nil {
+					t.Error("watcher context not canceled")
+				}
+				close(watcherStopped)
+				return nil
+			},
+		}, nil
+	}).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- svc.Run(runCtx) }()
+	<-ready
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/drain-stream", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	first := make([]byte, 5)
+	if _, err := io.ReadFull(resp.Body, first); err != nil {
+		t.Fatal(err)
+	}
+	svc.RequestDrain()
+	<-watcherStopped
+	select {
+	case err := <-done:
+		t.Fatalf("service exited before stream completed: %v", err)
+	default:
+	}
+	close(release)
+	tail, err := io.ReadAll(resp.Body)
+	if err != nil || string(tail) != "last" {
+		t.Fatalf("stream tail = %q, %v", tail, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestServiceShutdown_ViolentShutdownImmediatelyClosesServer(t *testing.T) {
 	ln, errListen := net.Listen("tcp", "127.0.0.1:0")

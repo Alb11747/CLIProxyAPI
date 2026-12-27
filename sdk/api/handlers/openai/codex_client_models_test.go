@@ -10,6 +10,39 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
+func TestCanonicalCodexPickerHidesOtherProvidersAndDuplicateRoutes(t *testing.T) {
+	r := registry.GetGlobalRegistry()
+	r.RegisterClient("codex-picker-test", "codex", []*registry.ModelInfo{
+		{ID: "picker-sol"},
+		{ID: "account/picker-sol", MetadataModelID: "picker-sol"},
+		{ID: "picker-old-sol", MetadataModelID: "picker-sol"},
+		{ID: "picker-custom", MetadataModelID: "picker-unlisted"},
+		{ID: "picker-custom-duplicate", MetadataModelID: "picker-unlisted"},
+	})
+	r.RegisterClient("second-provider-picker-test", "openai-compatibility", []*registry.ModelInfo{{ID: "picker-sol"}})
+	r.RegisterClient("claude-picker-test", "claude", []*registry.ModelInfo{{ID: "picker-opus"}})
+	t.Cleanup(func() {
+		r.UnregisterClient("claude-picker-test")
+		r.UnregisterClient("second-provider-picker-test")
+		r.UnregisterClient("codex-picker-test")
+	})
+	cfg := &config.SDKConfig{Client: config.ClientConfig{Codex: config.CodexClientConfig{CanonicalPicker: true}}}
+	handler := NewOpenAIAPIHandler(handlers.NewBaseAPIHandlers(cfg, nil))
+	models := handler.codexClientModelsResponse("0.169.0")["models"].([]map[string]any)
+	visibility := make(map[string]any, len(models))
+	for _, model := range models {
+		visibility[model["slug"].(string)] = model["visibility"]
+	}
+	for slug, want := range map[string]string{
+		"picker-sol": "list", "account/picker-sol": "hide", "picker-old-sol": "hide",
+		"picker-opus": "hide", "picker-custom": "list", "picker-custom-duplicate": "hide",
+	} {
+		if got := visibility[slug]; got != want {
+			t.Errorf("%s visibility = %v, want %s", slug, got, want)
+		}
+	}
+}
+
 func TestCodexClientModelsResponseMultiAgentV2FollowsConfig(t *testing.T) {
 	modelID := "codex-client-multi-agent-v2-test"
 	clientID := "codex-client-multi-agent-v2-test-client"

@@ -1289,6 +1289,15 @@ func TestClaudeExecutor_ConfirmedVSCodeOAuthPreservesToolNames(t *testing.T) {
 }
 
 func TestClaudeExecutor_ConfirmedSDKTSAgentSDKRequestPassesThroughWithRealProfile(t *testing.T) {
+	testConfirmedAgentSDKRequestPassesThroughWithRealProfile(t, "sdk-ts", "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.")
+}
+
+func TestClaudeExecutor_ConfirmedT3CodeRequestPassesThroughWithRealProfile(t *testing.T) {
+	testConfirmedAgentSDKRequestPassesThroughWithRealProfile(t, "t3-code", "You are Claude Code, Anthropic's official CLI for Claude.")
+}
+
+func testConfirmedAgentSDKRequestPassesThroughWithRealProfile(t *testing.T, entrypoint, identity string) {
+	t.Helper()
 	helps.ResetClaudeDeviceProfileCache()
 	var seenBody []byte
 	var seenHeaders http.Header
@@ -1317,7 +1326,7 @@ func TestClaudeExecutor_ConfirmedSDKTSAgentSDKRequestPassesThroughWithRealProfil
 		"X-Stainless-Arch":                          {"arm64"},
 	}
 	deviceIDs := []string{"0000000000000000000000000000000000000000000000000000000000000000"}
-	executor := NewClaudeExecutor(&config.Config{})
+	executor := NewClaudeExecutor(&config.Config{RejectClaudeCloaking: true})
 	auth := &cliproxyauth.Auth{
 		ID: "auth-sdk-ts-oauth",
 		Attributes: map[string]string{

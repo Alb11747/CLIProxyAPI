@@ -3437,6 +3437,13 @@ func (s claudeCloakSettings) buildSensitiveWordMatcher() *helps.SensitiveWordMat
 	return built
 }
 
+func (policy claudeWirePolicy) rejectCloaking(cfg *config.Config) error {
+	if cfg != nil && cfg.RejectClaudeCloaking && policy.Cloak {
+		return cliproxyauth.NewRequestScopedError("Claude request rejected because it would require cloaking; use a recognized native Claude Code client or explicitly configure uncloaked requests", http.StatusBadRequest)
+	}
+	return nil
+}
+
 func isClaudeCodeIdentitySystemText(text string) bool {
 	trimmed := strings.TrimSpace(text)
 	return trimmed == claudeCodeCLIIdentity ||
@@ -3708,6 +3715,9 @@ func applyCloakingInternalDoc(
 		return false, false, nil
 	}
 	policy, settings := resolveClaudeWirePolicy(cfg, auth, apiKey, confirmedClaudeCode)
+	if errPolicy := policy.rejectCloaking(cfg); errPolicy != nil {
+		return false, false, errPolicy
+	}
 	if !policy.Cloak {
 		changed := false
 		if policy.Uncloak {
@@ -5222,6 +5232,13 @@ func isExplicitPromptCacheMode(payloads ...[]byte) bool {
 	}
 	return false
 }
+
+// promptCacheModeHeader lets a client that cannot add prompt_cache_options to
+// its body (Claude Code through the Agent SDK) opt into explicit mode per
+// request. T3 Code sends it with DISABLE_PROMPT_CACHING for a compaction whose
+// cache has expired, so a markerless request stays uncached instead of getting
+// default breakpoints. The header is never forwarded upstream.
+const promptCacheModeHeader = "X-CPA-Prompt-Cache-Mode"
 
 func isExplicitPromptCacheModeDoc(doc *ojson.Doc, candidates ...[]byte) bool {
 	if doc != nil && doc.Len() > 0 {

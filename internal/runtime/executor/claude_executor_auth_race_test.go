@@ -24,6 +24,37 @@ func newSharedClaudeOAuthAuth(id string) *cliproxyauth.Auth {
 	}
 }
 
+func TestClaudeSetupTokenFlagsAreRaceFreeOnSharedCredential(t *testing.T) {
+	for _, flag := range []string{"skip_account_profile", "is_setup_token", "setup_token"} {
+		t.Run(flag, func(t *testing.T) {
+			auth := newSharedClaudeOAuthAuth("claude-race-setup-token")
+			auth.Metadata[flag] = true
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 1000; i++ {
+					claudeauth.StoreMetadataString(&auth.Metadata, "account_uuid", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 1000; i++ {
+					if !isClaudeSetupToken(auth, auth.Attributes["api_key"]) {
+						t.Error("setup-token flag stopped bypassing profile lookup during unrelated metadata writes")
+						return
+					}
+				}
+			}()
+			close(start)
+			wg.Wait()
+		})
+	}
+}
+
 func TestClaudeExecutorPrepareRequestAuthIsRaceFreeOnSharedCredential(t *testing.T) {
 	executor := NewClaudeExecutor(&config.Config{})
 	executor.oauthProfileFetcher = func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.OAuthProfile, error) {

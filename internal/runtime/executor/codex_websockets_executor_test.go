@@ -1693,6 +1693,17 @@ func TestParseCodexWebsocketErrorUsesUsageLimitRetryMetadata(t *testing.T) {
 	}
 }
 
+func TestParseCodexWebsocketErrorKeepsRetryAfterOf507(t *testing.T) {
+	err, ok := parseCodexWebsocketError([]byte(`{"type":"error","status":507,"body":{"error":{"type":"server_error","message":"upstream failed"}},"headers":{"retry-after":"7"}}`))
+	if !ok {
+		t.Fatalf("expected websocket error")
+	}
+	retryable, ok := err.(interface{ RetryAfter() *time.Duration })
+	if !ok || retryable.RetryAfter() == nil || *retryable.RetryAfter() != 7*time.Second {
+		t.Fatalf("lost the Retry-After of a 507: %#v", err)
+	}
+}
+
 func TestParseCodexWebsocketErrorPreservesWrappedBodyAndHeaders(t *testing.T) {
 	err, ok := parseCodexWebsocketError([]byte(`{"type":"error","status":429,"body":{"error":{"code":"websocket_connection_limit_reached","type":"server_error","message":"too many websocket connections"}},"headers":{"x-request-id":"req-1"}}`))
 	if !ok {
@@ -2726,7 +2737,8 @@ func TestCodexWebsockets_KeepalivePingDuringUpload_WithSession(t *testing.T) {
 			return nil
 		})
 
-		// Start server reader loop so server processes control frames.
+		// Read the request while processing control frames, then keep the socket
+		// open until the held payload write has actually reached the server.
 		readErrCh := make(chan error, 1)
 		payloadReceived := make(chan struct{})
 		go func() {
