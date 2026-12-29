@@ -21,6 +21,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/grokbuild"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/musecode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexappsmcp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -137,6 +138,19 @@ func (s *Server) setupRoutes() {
 		codexDirect.POST("/responses", openaiResponsesHandlers.Responses)
 		codexDirect.POST("/responses/compact", openaiResponsesHandlers.Compact)
 		codexDirect.POST("/alpha/search", s.codexAlphaSearch)
+		// Codex Apps MCP gateway: off unless codex.apps-mcp.enabled, and only
+		// for callers with an explicit binding (internal/codexappsmcp).
+		codexappsmcp.New(func() config.CodexAppsMCPConfig {
+			if cfg := s.getConfig(); cfg != nil {
+				return cfg.Codex.AppsMCP
+			}
+			return config.CodexAppsMCPConfig{}
+		}, codexappsmcp.ManagerUpstream{Manager: func() *auth.Manager {
+			if s.handlers == nil {
+				return nil
+			}
+			return s.handlers.AuthManager
+		}}).Register(codexDirect)
 	}
 
 	// Muse Code CLI direct endpoints (beside /v1)

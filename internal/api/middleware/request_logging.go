@@ -566,6 +566,10 @@ func shouldLogRequest(path string) bool {
 	if path == "/v1/files" {
 		return false
 	}
+	// Codex Apps MCP tool arguments and results can hold private app data.
+	if path == "/backend-api/codex/apps/mcp" {
+		return false
+	}
 	if strings.HasPrefix(path, "/v0/management") || strings.HasPrefix(path, "/v8/management") || strings.HasPrefix(path, "/management") {
 		return false
 	}
