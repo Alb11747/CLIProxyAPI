@@ -11,6 +11,7 @@ import (
 
 // RecoverSubscriptionQuota applies a fresh provider usage reading to the
 // exact credential snapshot used by the probe. Other runtime blocks survive.
+// available maps each limit in the reading to whether it can be used again.
 func (m *Manager) RecoverSubscriptionQuota(ctx context.Context, probed *Auth, available map[string]bool) error {
 	if m == nil || probed == nil || len(available) == 0 {
 		return nil
@@ -51,7 +52,7 @@ func recoverSubscriptionQuota(auth, before *Auth, available map[string]bool, now
 	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
 	changed := false
 	if auth.Quota.Reason == "credential_quota" && !effectiveCredQuotaForceUntil(auth).After(now) &&
-		subscriptionQuotaRestored(provider, auth.Quota, auth.LastError, available, now) {
+		credentialQuotaRestored(provider, auth, available, now) {
 		releaseCredentialQuota(auth, before, now, false)
 		changed = true
 	}
@@ -77,18 +78,37 @@ func recoverSubscriptionQuota(auth, before *Auth, available map[string]bool, now
 	return changed
 }
 
+// credentialQuotaRestored reports whether the reading frees a cooldown of the
+// whole credential. Any later Codex response replaces the limit recorded on the
+// credential, so only the rejected models tell which limits must be back. The
+// plan must be back too, because the release also frees the models that use it.
+func credentialQuotaRestored(provider string, auth *Auth, available map[string]bool, now time.Time) bool {
+	quota := auth.Quota
+	if provider == "codex" {
+		if !available["plan"] {
+			return false
+		}
+		quota.Signals = nil
+		for _, state := range auth.ModelStates {
+			if state == nil || !codexUsageLimitReached(state.LastError) {
+				continue
+			}
+			if !codexLimitAvailable(state.Quota, available) {
+				return false
+			}
+			quota.Signals = state.Quota.Signals
+		}
+	}
+	return subscriptionQuotaRestored(provider, quota, auth.LastError, available, now)
+}
+
 func subscriptionQuotaRestored(provider string, quota QuotaState, lastError *Error, available map[string]bool, now time.Time) bool {
 	if !quota.Exceeded || !quota.NextRecoverAt.After(now) {
 		return false
 	}
 	switch provider {
 	case "codex":
-		if !available["plan"] || lastError == nil || lastError.HTTPStatus != http.StatusTooManyRequests {
-			return false
-		}
-		detail := ojson.Parse(lastError.Message).Get("error")
-		return lastError.Code == "usage_limit_reached" || detail.Get("type").String() == "usage_limit_reached" ||
-			detail.Get("code").String() == "usage_limit_reached"
+		return codexUsageLimitReached(lastError) && codexLimitAvailable(quota, available)
 	case "claude":
 		_, signals := claudeSignalsFromEvaluatedQuota(quota)
 		matched := false
@@ -104,4 +124,42 @@ func subscriptionQuotaRestored(provider string, quota QuotaState, lastError *Err
 		return matched
 	}
 	return false
+}
+
+// codexUsageLimitReached recognizes a usage limit by its error code or by any of
+// the envelopes that the Codex executor turns into a quota cooldown.
+func codexUsageLimitReached(err *Error) bool {
+	if err == nil || err.HTTPStatus != http.StatusTooManyRequests {
+		return false
+	}
+	body := ojson.Parse(err.Message)
+	for _, value := range []string{
+		err.Code,
+		body.Get("error.type").String(), body.Get("type").String(), body.Get("body.error.type").String(),
+		body.Get("error.code").String(), body.Get("code").String(), body.Get("body.error.code").String(),
+	} {
+		if strings.EqualFold(strings.TrimSpace(value), "usage_limit_reached") {
+			return true
+		}
+	}
+	return false
+}
+
+// codexLimitAvailable reports whether the reading frees the limit recorded with a
+// Codex cooldown. Without a recorded limit, any of them may be the cause, so all
+// must be available.
+func codexLimitAvailable(quota QuotaState, available map[string]bool) bool {
+	limit := strings.ToLower(strings.TrimSpace(quota.Signals["X-Codex-Active-Limit"]))
+	switch limit {
+	case "codex", "premium":
+		limit = "plan"
+	case "":
+		for _, ok := range available {
+			if !ok {
+				return false
+			}
+		}
+		limit = "plan"
+	}
+	return available[limit]
 }
