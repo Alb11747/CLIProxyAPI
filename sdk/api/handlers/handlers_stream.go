@@ -205,6 +205,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 	var reporter *helps.UsageReporter
 	if !execOptions.InternalSource {
 		reporter = helps.NewUsageReporter(execCtx, executorPluginID, modelName, nil)
+		execCtx = reporter.Upstream.WithContext(execCtx)
 		reporter.ApplyPluginExecutorAttribution(executorPluginID, nil)
 		reporter.SetTranslatedReasoningEffort(req.Payload, entryProtocol)
 		reporter.StartResponseTTFT()
@@ -745,8 +746,10 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		responseSSEValidator = &sseJSONValidationState{}
 	}
 
+	// Header initialization and retries are synchronous. Do not capture the full
+	// request and options in the long-lived chunk transformer.
+	streamMetadata := opts.Metadata
 	transformStreamPayload := func(payload []byte, chunkIndex *int, historyChunks [][]byte) ([]byte, bool, *interfaces.ErrorMessage) {
-		applyStreamHeaderInit()
 		payload = cloneBytes(payload)
 		if streamInterceptorsActive {
 			chunkReq := pluginapi.StreamChunkInterceptRequest{
@@ -758,7 +761,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				ResponseHeaders: cloneHeader(rawStreamHeaders),
 				Body:            payload,
 				ChunkIndex:      *chunkIndex,
-				Metadata:        opts.Metadata,
+				Metadata:        streamMetadata,
 			}
 			// Re-evaluate each chunk so mid-stream plugin reloads stay correct.
 			// Schema v5+ omits history here.
@@ -801,6 +804,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 
 	var bootstrapPayload []byte
+	var bootstrapPairedTerminalError bool
 	bootstrapChunkIndex := 0
 	var bootstrapHistoryChunks [][]byte
 	var bootstrapStreamErr error
@@ -824,6 +828,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			if len(chunk.Payload) == 0 {
 				continue
 			}
+			applyStreamHeaderInit()
 			payload, deliverable, errMsg := transformStreamPayload(chunk.Payload, &bootstrapChunkIndex, bootstrapHistoryChunks)
 			if errMsg != nil {
 				bootstrapErr = errMsg
@@ -833,6 +838,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				continue
 			}
 			bootstrapPayload = payload
+			bootstrapPairedTerminalError = chunk.PairedTerminalError
 			return
 		}
 	}
@@ -913,6 +919,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		streamClosedBeforeRead = false
 		bootstrapStreamErr = nil
 		bootstrapPayload = nil
+		bootstrapPairedTerminalError = false
 		bootstrapChunkIndex = 0
 		bootstrapHistoryChunks = nil
 		if responseSSEValidator != nil {
@@ -965,7 +972,8 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			}
 		}
 
-		sendData := func(chunk []byte) bool {
+		sendData := func(chunk []byte, pairedTerminalError bool) bool {
+			coreexecutor.RecordDuplexWebsocketDataChunk(ctx, pairedTerminalError)
 			if ctx == nil {
 				dataChan <- chunk
 				return true
@@ -992,7 +1000,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		chunkIndex := bootstrapChunkIndex
 		historyChunks := bootstrapHistoryChunks
 		if bootstrapPayload != nil {
-			if okSendData := sendData(bootstrapPayload); !okSendData {
+			if okSendData := sendData(bootstrapPayload, bootstrapPairedTerminalError); !okSendData {
 				completionOutcome = pluginapi.RequestCompletionCanceled
 				completionStatus = 0
 				if ctx != nil {
@@ -1048,7 +1056,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			if !deliverable {
 				continue
 			}
-			if okSendData := sendData(payload); !okSendData {
+			if okSendData := sendData(payload, chunk.PairedTerminalError); !okSendData {
 				completionOutcome = pluginapi.RequestCompletionCanceled
 				completionStatus = 0
 				if ctx != nil {

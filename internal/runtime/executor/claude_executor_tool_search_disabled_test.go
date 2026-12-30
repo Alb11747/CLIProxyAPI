@@ -67,7 +67,8 @@ func renderToolSearchExecutorGolden(t *testing.T) map[string]string {
 			auth := &cliproxyauth.Auth{Attributes: attrs, Metadata: map[string]any{"account_uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}}
 			upstream := &midSystemUpstream{}
 			ctx := upstream.context(t, nil)
-			ex := NewClaudeExecutor(&config.Config{})
+			// Reproduce the recorded software profile independently of the fork's live baseline.
+			ex := NewClaudeExecutor(&config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{UserAgent: "claude-cli/2.1.354 (external, cli)"}})
 			var errSend error
 			switch path {
 			case "execute":
@@ -258,7 +259,8 @@ func TestClaudeExecutor_ToolSearchFallbackPinsTranslation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			enableClaudeToolSearchForTest(t, tc.start)
-			ex := NewClaudeExecutor(&config.Config{})
+			// Reproduce the recorded software profile independently of the fork's live baseline.
+			ex := NewClaudeExecutor(&config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{UserAgent: "claude-cli/2.1.354 (external, cli)"}})
 			req := cliproxyexecutor.Request{Model: "claude-sonnet-4-5", Payload: payload}
 			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: payload}
 			ctx, req, _ := ex.applyNativeToolSearchFallback(context.Background(), tc.auth, sdktranslator.FormatOpenAIResponse, "claude-sonnet-4-5", req, opts)

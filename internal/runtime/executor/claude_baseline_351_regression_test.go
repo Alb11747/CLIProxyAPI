@@ -33,6 +33,7 @@ func TestApplyClaudeHeadersRequestClassPatchBoundaries(t *testing.T) {
 		{version: "2.1.345", want1P: "main"},
 		{version: "2.1.346", want1P: "main"},
 		{version: "2.1.351", want1P: "main"},
+		{version: "2.1.354", want1P: "main"},
 	} {
 		t.Run(tc.version, func(t *testing.T) {
 			auth := &cliproxyauth.Auth{ID: "baseline-" + tc.version, Metadata: map[string]any{"access_token": "sk-ant-oat01-baseline"}}

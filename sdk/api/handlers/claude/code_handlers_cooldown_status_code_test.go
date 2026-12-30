@@ -551,3 +551,38 @@ func TestClaudeCooldownStatusCode_ConcurrentReloadConsistency(t *testing.T) {
 	stop.Store(true)
 	wg.Wait()
 }
+
+func TestClaudeCodexQuotaHTTPAndCommittedStream(t *testing.T) {
+	h := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{PassthroughHeaders: true}, nil))
+	for _, mode := range []string{"http", "stream"} {
+		t.Run(mode, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			msg := &interfaces.ErrorMessage{StatusCode: 429, Error: errors.New(`{"error":{"type":"usage_limit_reached","message":"quota resets at 17:00 UTC"}}`), Addon: http.Header{"Retry-After": {"3600"}}}
+			var body string
+			if mode == "http" {
+				h.WriteErrorResponse(c, msg)
+				if rec.Code != 429 || rec.Header().Get("Retry-After") != "3600" {
+					t.Fatalf("HTTP %d retry %q", rec.Code, rec.Header().Get("Retry-After"))
+				}
+				body = rec.Body.String()
+			} else {
+				c.Header("Content-Type", "text/event-stream")
+				_, _ = c.Writer.Write([]byte(": keep-alive\n\n"))
+				c.Writer.Flush()
+				errs := make(chan *interfaces.ErrorMessage, 1)
+				errs <- msg
+				close(errs)
+				h.forwardClaudeStream(c, c.Writer, func(error) {}, nil, errs)
+				_, body, _ = strings.Cut(rec.Body.String(), "event: error\ndata: ")
+				if rec.Code != 200 {
+					t.Fatalf("stream status %d", rec.Code)
+				}
+			}
+			if ojson.Get(body, "error.type").String() != "rate_limit_error" || ojson.Get(body, "error.message").String() != "quota resets at 17:00 UTC" {
+				t.Fatalf("unexpected Claude error %s", body)
+			}
+		})
+	}
+}

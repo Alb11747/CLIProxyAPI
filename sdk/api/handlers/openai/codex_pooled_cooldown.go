@@ -1,13 +1,12 @@
 package openai
 
 import (
-	"encoding/json"
 	"net/http"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	"github.com/tidwall/gjson"
 )
 
 // Codex needs both usage_limit_reached and native quota headers to report a
@@ -20,23 +19,31 @@ func codexPooledCooldownMessage(msg *interfaces.ErrorMessage) *interfaces.ErrorM
 	if len(headers) == 0 {
 		return msg
 	}
-	message := gjson.Get(responsesStreamErrorText(msg, msg.StatusCode), "error.message").String()
-	if message == "" {
-		message = responsesStreamErrorText(msg, msg.StatusCode)
+	text := responsesStreamErrorText(msg, msg.StatusCode)
+	// Preserve sanitized native fields such as plan_type. Generic local
+	// cooldowns need a Codex envelope. Both paths use the pool's timing.
+	doc := ojson.NewDocString(text)
+	if doc.Get("error.type").String() != "usage_limit_reached" {
+		message := doc.Get("error.message").String()
+		if message == "" {
+			message = text
+		}
+		doc = ojson.NewDocString(`{"error":{"type":"usage_limit_reached","code":"model_cooldown"}}`)
+		if err := doc.Set("error.message", message); err != nil {
+			return msg
+		}
 	}
-	// This object contains only strings and a trusted integer, so marshaling cannot fail.
 	delay := coreauth.SafeResponseHeaders(msg.Error).Get("Retry-After")
 	if delay == "" {
 		delay = "0"
 	}
-	body, _ := json.Marshal(map[string]any{"error": map[string]any{
-		"type": "usage_limit_reached", "code": "model_cooldown", "reset_seconds": json.Number(delay),
-		"message":           message,
-		"resets_at":         json.Number(headers.Get("X-Codex-Primary-Reset-At")),
-		"resets_in_seconds": json.Number(delay),
-	}})
+	if doc.SetRawBytes("error.resets_at", []byte(headers.Get("X-Codex-Primary-Reset-At"))) != nil ||
+		doc.SetRawBytes("error.resets_in_seconds", []byte(delay)) != nil ||
+		doc.SetRawBytes("error.reset_seconds", []byte(delay)) != nil {
+		return msg
+	}
 	native := *msg
-	native.Error = &responsesStreamSanitizedError{message: string(body), cause: msg.Error}
+	native.Error = &responsesStreamSanitizedError{message: doc.String(), cause: msg.Error}
 	native.DirectResponse = false
 	native.Body = nil
 	native.Addon = msg.Addon.Clone()

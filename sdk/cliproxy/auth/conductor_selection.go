@@ -43,17 +43,6 @@ func isPluginSchedulerActive(scheduler PluginScheduler) bool {
 	return true
 }
 
-func snapshotSessionBindingAdvisor(scheduler PluginScheduler) PluginSessionBindingAdvisor {
-	if scheduler == nil {
-		return nil
-	}
-	advisor, ok := scheduler.(PluginSessionBindingAdvisor)
-	if !ok || advisor == nil || !advisor.HasSessionBindingAdvisor() {
-		return nil
-	}
-	return advisor
-}
-
 type sessionBindingAdvisorContextKey struct{}
 
 func withSessionBindingAdvisor(ctx context.Context, advisor PluginSessionBindingAdvisor) context.Context {
@@ -91,24 +80,6 @@ func pluginSchedulerWantsAcrossPriorities(scheduler PluginScheduler) bool {
 	return false
 }
 
-func pluginSchedulerNeedsAllPriorities(scheduler PluginScheduler) bool {
-	if pluginSchedulerWantsAcrossPriorities(scheduler) {
-		return true
-	}
-	if pool, ok := scheduler.(pluginSchedulerPriorityPool); ok && pool != nil {
-		if pool.SchedulerWantsAllPriorityCandidates() {
-			return true
-		}
-		// Hosts that narrow per-scheduler priority tiers internally can receive the full
-		// available pool while an active scheduler is installed, so hot-reloading a single
-		// non-across scheduler into an across-priorities replacement still sees lower tiers.
-		if state, okState := scheduler.(pluginSchedulerState); okState && state != nil && state.HasScheduler() {
-			return true
-		}
-	}
-	return false
-}
-
 func (m *Manager) snapshotPluginSchedulerRef() PluginScheduler {
 	if m == nil {
 		return nil
@@ -117,11 +88,6 @@ func (m *Manager) snapshotPluginSchedulerRef() PluginScheduler {
 	scheduler := m.pluginScheduler
 	m.mu.RUnlock()
 	return scheduler
-}
-
-func (m *Manager) snapshotPluginScheduler() (PluginScheduler, bool) {
-	scheduler := m.snapshotPluginSchedulerRef()
-	return scheduler, pluginSchedulerNeedsAllPriorities(scheduler)
 }
 
 // PluginSchedulerWantsAcrossPriorities reports whether the configured plugin scheduler
@@ -399,6 +365,7 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 		regEpoch             uint64
 		now                  time.Time
 		cooldownStateChanged bool
+		adoptedRefresh       bool
 	)
 
 	releaseMutation := m.lockAuthMutation(authID)
@@ -456,6 +423,7 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 					continue
 				}
 				clonedState := state.Clone()
+				promoteExpiredModelCooldownWatermarks(clonedState, now)
 				resetModelState(clonedState, now)
 				candidateAuth.ModelStates[modelKey] = clonedState
 				candidateChanged = true
@@ -466,17 +434,22 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 
 			if globalReg.ClientRegistrationEpoch(authID) == regEpoch {
 				auth.ModelStates = candidateAuth.ModelStates
+				var adoptedCooldown bool
 				if candidateChanged {
 					reconcileAggregatedAuthState(auth, now)
 					auth.Generation++
 					auth.UpdatedAt = now
-					if errPersist := m.persistLocked(context.Background(), auth); errPersist != nil {
+					var errPersist error
+					adoptedRefresh, adoptedCooldown, errPersist = m.persistLockedWithAdoption(WithCodexDiskOuterProtection(context.Background()), auth)
+					if errPersist != nil {
 						logEntryWithRequestID(ctx).WithField("auth_id", auth.ID).Warnf("failed to persist auth changes during model state reconciliation: %v", errPersist)
 					}
 				}
 				if trackCooldownState {
 					cooldownRecordsAfter := m.cooldownStateRecordsForAuthLocked(auth, now)
-					cooldownStateChanged = candidateChanged || !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+					cooldownStateChanged = adoptedCooldown || candidateChanged || !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+				} else if adoptedCooldown {
+					cooldownStateChanged = true
 				}
 				snapshot = auth.Clone()
 				break
@@ -485,6 +458,9 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if adoptedRefresh {
+		m.queueRefreshReschedule(authID)
+	}
 
 	if snapshot == nil {
 		return
@@ -752,7 +728,7 @@ func (m *Manager) migrateAuthAliasModelStatesLocked(auth *Auth, supportedModels 
 		if working == nil {
 			working = &Auth{Provider: auth.Provider, ModelStates: cloneModelStates(auth.ModelStates)}
 		}
-		if state != nil && (!modelStateIsClean(state) || isModelStateActiveCooldown(state, now)) {
+		if state != nil && (!modelStateIsClean(state) || isModelStateActiveCooldown(state, now) || modelStateHasRecoveryWatermarks(state)) {
 			mergeOrSetModelState(working, targetKey, state)
 		}
 		delete(working.ModelStates, stateKey)
@@ -876,10 +852,17 @@ func (m *Manager) publishOAuthModelAliasAndReconcileStates(ctx context.Context, 
 		}
 		if item.changed {
 			releaseMutation := m.lockAuthMutation(item.authID)
+			var adopted bool
 			m.mu.Lock()
 			if current, ok := m.auths[item.authID]; ok && current != nil {
-				if errPersist := m.persistLocked(context.Background(), current); errPersist != nil {
+				var adoptedCooldown bool
+				var errPersist error
+				adopted, adoptedCooldown, errPersist = m.persistLockedWithAdoption(WithCodexDiskOuterProtection(context.Background()), current)
+				if errPersist != nil {
 					logEntryWithRequestID(ctx).WithField("auth_id", current.ID).Warnf("failed to persist auth changes during alias state reconciliation: %v", errPersist)
+				}
+				if adoptedCooldown {
+					cooldownStateChanged = true
 				}
 				postNow := time.Now()
 				if m.migrateAuthAliasModelStatesLocked(current, nil, postNow, false) {
@@ -895,6 +878,10 @@ func (m *Manager) publishOAuthModelAliasAndReconcileStates(ctx context.Context, 
 			}
 			m.mu.Unlock()
 			releaseMutation()
+			if adopted {
+				m.RefreshSchedulerEntry(item.authID)
+				m.queueRefreshReschedule(item.authID)
+			}
 		}
 	}
 	if cooldownStateChanged {
@@ -1112,15 +1099,34 @@ func (m *Manager) SetRoundTripperProvider(p RoundTripperProvider) {
 	m.mu.Unlock()
 }
 
+// Retain the responding provider's classification after stripping attempt
+// wrappers, so terminal annotation cannot turn capacity into pooled quota.
+type codexCapacity429 struct{ error }
+
+func (e codexCapacity429) Unwrap() error            { return e.error }
+func (codexCapacity429) IsTransientRateLimit() bool { return true }
+
+// A router rejection or explicit account wait owns its reset. A WebSocket
+// transport binding alone does not make the deadline account-specific.
+func preserve429Timing(opts cliproxyexecutor.Options, err error) bool {
+	return IsExplicitSchedulerRejection(err) || strings.TrimSpace(opts.Headers.Get(waitWhenOutHeader)) == "1" || isTransientRateLimitError(err)
+}
+
 // A newly exhausted pool must report its reset on the request that discovered
 // it, rather than requiring another request to get a selection cooldown error.
 func (m *Manager) pooledCooldownAfterRateLimit(ctx context.Context, providers []string, routeModel string, opts cliproxyexecutor.Options, err error) error {
-	if statusCodeFromError(err) != http.StatusTooManyRequests || m.HomeEnabled() {
+	// Pool membership and scheduler hints do not identify the responding upstream.
+	freshCodex429 := upstreamAttemptProviderFromError(err) == "codex"
+	err = unwrapExecutionBoundaryError(err)
+	if statusCodeFromError(err) != http.StatusTooManyRequests || m.HomeEnabled() || preserve429Timing(opts, err) {
 		return err
 	}
 	var existing *modelCooldownError
 	if errors.As(err, &existing) {
 		return err
+	}
+	if freshCodex429 && !isCredentialScopedError(err) && isCodexTransientRateLimit("codex", resultErrorFromError(err)) {
+		return codexCapacity429{annotateTrustedRetryAfterByHint(err)}
 	}
 	providerSet := make(map[string]struct{}, len(providers))
 	for _, provider := range providers {
@@ -1156,6 +1162,7 @@ func (m *Manager) pooledCooldownAfterRateLimit(ctx context.Context, providers []
 		return err
 	}
 	cooldown.cause = err
+	cooldown.freshCodex429 = freshCodex429
 	return cooldown
 }
 
@@ -1445,6 +1452,9 @@ func latestCandidateErrorForModel(auths []*Auth, selectionModelFunc func(*Auth) 
 
 func schedulerAttributeSensitive(key string) bool {
 	key = strings.ToLower(strings.TrimSpace(key))
+	if key == AttributeConfiguredAccountID {
+		return true
+	}
 	normalized := strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(key)
 	compact := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").Replace(key)
 	for _, fragment := range []string{
@@ -1595,17 +1605,6 @@ func pickSchedulerAuthByID(candidates []*Auth, authID string) *Auth {
 	return nil
 }
 
-func builtinSchedulerStrategy(delegate string) (schedulerStrategy, bool) {
-	switch strings.TrimSpace(delegate) {
-	case pluginapi.SchedulerBuiltinRoundRobin:
-		return schedulerStrategyRoundRobin, true
-	case pluginapi.SchedulerBuiltinFillFirst:
-		return schedulerStrategyFillFirst, true
-	default:
-		return schedulerStrategyCustom, false
-	}
-}
-
 func (m *Manager) pickViaBuiltinScheduler(ctx context.Context, strategy schedulerStrategy, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, bool, error) {
 	if m == nil || m.scheduler == nil {
 		return nil, false, nil
@@ -1692,23 +1691,15 @@ func filterAuthsExcluding(auths []*Auth, excluded map[string]struct{}) []*Auth {
 
 func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginScheduler, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth, capacityCooldowns map[string]capacityCooldown, hostBlocks map[string]any) (*Auth, bool, map[string]struct{}, error) {
 	retry := quotaRetryFromContext(ctx)
-	if scheduler == nil {
-		clearSchedulerSelectionID(opts.Metadata)
+	clearSchedulerSelectionID(opts.Metadata)
+	if !isPluginSchedulerActive(scheduler) {
 		return nil, false, nil, nil
 	}
-	if state, ok := scheduler.(pluginSchedulerState); ok && !state.HasScheduler() {
-		clearSchedulerSelectionID(opts.Metadata)
-		return nil, false, nil, nil
+	if ctx != nil && ctx.Err() != nil {
+		return nil, true, nil, ctx.Err()
 	}
-	opts.EnsureMetadata()
+	// The router must see even an empty pool to explain a pinned account's reset.
 	selectionID := uuid.NewString()
-	opts.Metadata[cliproxyexecutor.SelectionIDMetadataKey] = selectionID
-	keepSelectionID := false
-	defer func() {
-		if !keepSelectionID {
-			clearSchedulerSelectionID(opts.Metadata)
-		}
-	}()
 	providerKey := strings.ToLower(strings.TrimSpace(provider))
 	requestProvider := providerKey
 	if providerKey == "mixed" {
@@ -1725,25 +1716,20 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		Options:     schedulerOptions(opts),
 		Candidates:  schedulerAuthCandidates(candidates),
 	}
+	if req.Options.Metadata == nil {
+		req.Options.Metadata = make(map[string]any)
+	}
+	req.Options.Metadata[cliproxyexecutor.SelectionIDMetadataKey] = selectionID
 	if len(hostBlocks) > 0 {
-		if req.Options.Metadata == nil {
-			req.Options.Metadata = make(map[string]any)
-		}
 		req.Options.Metadata[pluginapi.CodexCooldownsKey] = hostBlocks
 	}
 	delete(req.Options.Metadata, "claude_capacity_retry")
 	delete(req.Options.Metadata, subscriptionRetryFromKey)
 	if retry.cause != nil {
-		if req.Options.Metadata == nil {
-			req.Options.Metadata = make(map[string]any)
-		}
 		req.Options.Metadata[subscriptionRetryFromKey] = retry.auth
 	}
 	wait := capacityWaitFromContext(ctx)
 	if wait.active() && wait.provider == "claude" {
-		if req.Options.Metadata == nil {
-			req.Options.Metadata = make(map[string]any)
-		}
 		req.Options.Metadata["claude_capacity_retry"] = true
 	}
 	for i := range req.Candidates {
@@ -1802,7 +1788,7 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		if err := codexfunding.Bind(ctx, req, resp, selected.ID, executorKeyFromAuth(selected), opts.Headers); err != nil {
 			return nil, true, nil, wrapRequestStopError(err)
 		}
-		keepSelectionID = true
+		opts.EnsureMetadata()[cliproxyexecutor.SelectionIDMetadataKey] = selectionID
 		return selected, true, nil, nil
 	}
 	if ctx != nil {
@@ -1813,29 +1799,14 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 	if errPick != nil {
 		return nil, true, nil, errPick
 	}
-	excluded := excludedCandidateIDSet(resp.ExcludeCandidates)
 	if !handled || !resp.Handled {
-		return nil, false, excluded, nil
+		return nil, false, excludedCandidateIDSet(resp.ExcludeCandidates), nil
 	}
 	if resp.Reject {
-		rejectCode := strings.TrimSpace(resp.RejectCode)
-		if rejectCode == pluginapi.ClaudeRouterHoldCode && (len(req.Providers) != 1 || req.Providers[0] != "claude" || resp.RejectHTTPStatus != http.StatusServiceUnavailable) {
-			rejectCode = "auth_unavailable"
+		if strings.TrimSpace(resp.RejectCode) == pluginapi.ClaudeRouterHoldCode && (len(req.Providers) != 1 || req.Providers[0] != "claude" || resp.RejectHTTPStatus != http.StatusServiceUnavailable) {
+			resp.RejectCode = "auth_unavailable"
 		}
-		if rejectCode == "" {
-			rejectCode = "auth_unavailable"
-		}
-		rejectMessage := strings.TrimSpace(resp.RejectReason)
-		if rejectMessage == "" {
-			rejectMessage = "scheduler rejected candidate selection"
-		}
-		return nil, true, nil, wrapSchedulerRejectError(newSchedulerRejectionError(
-			rejectCode,
-			rejectMessage,
-			resp.RejectHTTPStatus,
-			resp.RejectRetryAfterSeconds,
-			resp.RejectBody,
-		))
+		return nil, true, nil, NewSchedulerRejection(resp)
 	}
 	if len(candidates) == 0 {
 		return nil, false, nil, nil
@@ -1844,18 +1815,24 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		if err := codexfunding.Bind(ctx, req, resp, selected.ID, executorKeyFromAuth(selected), opts.Headers); err != nil {
 			return nil, true, nil, wrapRequestStopError(err)
 		}
-		keepSelectionID = true
+		opts.EnsureMetadata()[cliproxyexecutor.SelectionIDMetadataKey] = selectionID
 		return selected, true, nil, nil
 	}
-
-	strategy, okStrategy := builtinSchedulerStrategy(resp.DelegateBuiltin)
-	if !okStrategy {
+	var strategy schedulerStrategy
+	switch strings.TrimSpace(resp.DelegateBuiltin) {
+	case pluginapi.SchedulerBuiltinRoundRobin:
+		strategy = schedulerStrategyRoundRobin
+	case pluginapi.SchedulerBuiltinFillFirst:
+		strategy = schedulerStrategyFillFirst
+	default:
 		return nil, false, nil, nil
 	}
+	excluded := excludedCandidateIDSet(resp.ExcludeCandidates)
 	effectiveTried := mergeTriedAuthIDs(tried, excluded)
+	opts.EnsureMetadata()[cliproxyexecutor.SelectionIDMetadataKey] = selectionID
 	selected, handledBuiltin, errBuiltin := m.pickViaBuiltinScheduler(ctx, strategy, providerKey, providers, model, opts, effectiveTried)
-	if errBuiltin == nil && handledBuiltin && selected != nil {
-		keepSelectionID = true
+	if errBuiltin != nil || !handledBuiltin || selected == nil {
+		clearSchedulerSelectionID(opts.Metadata)
 	}
 	return selected, handledBuiltin, excluded, errBuiltin
 }
@@ -2913,9 +2890,11 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
-	pluginScheduler, schedulerAcross := m.snapshotPluginScheduler()
+	pluginScheduler := m.snapshotPluginSchedulerRef()
+	schedulerPlan := NewPluginSchedulerPlan(pluginScheduler)
+	schedulerAcross := schedulerPlan.AllPriorities
 	pluginSchedulerActive := isPluginSchedulerActive(pluginScheduler)
-	sessionBindingAdvisor := snapshotSessionBindingAdvisor(pluginScheduler)
+	sessionBindingAdvisor, _ := pluginScheduler.(PluginSessionBindingAdvisor)
 	sessionBindingRestorer := snapshotSessionBindingRestorer(pluginScheduler)
 
 	m.mu.RLock()
@@ -3488,9 +3467,11 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	if len(providerSet) == 0 {
 		return nil, nil, "", &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
-	pluginScheduler, schedulerAcross := m.snapshotPluginScheduler()
+	pluginScheduler := m.snapshotPluginSchedulerRef()
+	schedulerPlan := NewPluginSchedulerPlan(pluginScheduler)
+	schedulerAcross := schedulerPlan.AllPriorities
 	pluginSchedulerActive := isPluginSchedulerActive(pluginScheduler)
-	sessionBindingAdvisor := snapshotSessionBindingAdvisor(pluginScheduler)
+	sessionBindingAdvisor, _ := pluginScheduler.(PluginSessionBindingAdvisor)
 	sessionBindingRestorer := snapshotSessionBindingRestorer(pluginScheduler)
 
 	m.mu.RLock()
@@ -4115,6 +4096,9 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
 	}
 	switch statusCodeFromError(lastErr) {
 	case http.StatusTooManyRequests:
+		if preserve429Timing(opts, lastErr) {
+			return lastErr
+		}
 		var marker interface{ IsModelCooldown() bool }
 		if errors.As(lastErr, &marker) && marker != nil && marker.IsModelCooldown() {
 			return lastErr
@@ -4166,6 +4150,140 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
 	default:
 		return lastErr
 	}
+}
+
+// ReconcilePoolCooldownTerminalError reconciles a terminal 429 error against
+// the full eligible credential pool for the model, ignoring any connection-level
+// pinned auth binding unless the session is strictly bound under
+// session-affinity-rebind-on: never. When failedAuthID is non-empty, that
+// credential is treated as just exhausted (handling disconnect callbacks that
+// can race ahead of recordExecutionResult) and its own retry hint is compared
+// against sibling recovery deadlines.
+func (m *Manager) ReconcilePoolCooldownTerminalError(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, failedAuthID string, err error) error {
+	return m.reconcilePoolCooldownTerminalErrorAt(ctx, providers, model, opts, failedAuthID, err, time.Now())
+}
+
+func (m *Manager) reconcilePoolCooldownTerminalErrorAt(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, failedAuthID string, err error, now time.Time) error {
+	if m == nil || err == nil || m.HomeEnabled() {
+		return err
+	}
+	if statusCodeFromError(err) != http.StatusTooManyRequests {
+		return err
+	}
+	if IsContinuityTerminatedError(err) {
+		return err
+	}
+	// Reconciliation can run well after selection, even when the pool
+	// cannot shorten the deadline. Do not mutate an error held by the stream.
+	if direct, ok := err.(*modelCooldownError); ok {
+		updated := *direct
+		updated.resetIn = max(0, updated.resetAt.Sub(now))
+		err = &updated
+	}
+	if IsExplicitSchedulerRejection(err) {
+		return err
+	}
+	if strings.TrimSpace(opts.Headers.Get(waitWhenOutHeader)) == "1" {
+		if HasTrustedRetryDeadline(err) {
+			return err
+		}
+		return annotateTrustedRetryAfterByHint(err)
+	}
+	transient := isTransientRateLimitError(err)
+	trimmedFailed := strings.TrimSpace(failedAuthID)
+	if rerr := resultErrorFromError(err); rerr != nil {
+		var failedAuth *Auth
+		if trimmedFailed != "" {
+			failedAuth, _ = m.GetByID(trimmedFailed)
+		}
+		res := Result{Error: rerr}
+		if failedAuth != nil {
+			res.Provider = failedAuth.Provider
+		} else if len(providers) > 0 {
+			res.Provider = providers[0]
+		}
+		// A mixed route's first provider need not have served this turn.
+		if _, direct := err.(*modelCooldownError); !direct && failedAuth != nil && !isCredentialScopedError(err) {
+			transient = transient || isCodexTransientRateLimit(executorKeyFromAuth(failedAuth), rerr)
+		}
+		m.ApplyRequestScopedErrorResult(ctx, failedAuth, err, &res)
+		if shouldSkipCredentialCooldown(res.Error) {
+			return err
+		}
+	}
+	if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity != nil && affinity.rebindNeverForModel(model) {
+		var authErr *Error
+		if errors.As(err, &authErr) && authErr != nil && authErr.Code == "session_auth_unavailable" {
+			return err
+		}
+		if _, present := affinity.peekRequestBinding(providers, model, opts); present {
+			return err
+		}
+	}
+	var existingPool *poolCooldownTerminalError
+	hasExistingPool := errors.As(err, &existingPool) && existingPool != nil
+	var existingMC *modelCooldownError
+	hasExistingMC := !hasExistingPool && errors.As(err, &existingMC) && existingMC != nil
+	if !hasExistingPool && !hasExistingMC {
+		var marker interface{ IsModelCooldown() bool }
+		if errors.As(err, &marker) && marker != nil && marker.IsModelCooldown() {
+			return err
+		}
+	}
+	var excluded map[string]struct{}
+	if trimmedFailed != "" {
+		excluded = map[string]struct{}{trimmedFailed: {}}
+	}
+	snap := m.inspectPoolAvailabilityForModelAt(ctx, providers, model, opts, now, excluded, true)
+	if snap.totalCandidates == 0 {
+		return err
+	}
+	deadline := snap.earliest
+	hasQuota := snap.hasQuotaCooldown
+	if trimmedFailed != "" {
+		if snap.hasOtherUnblocked {
+			return err
+		}
+		if transient {
+			return annotateTrustedRetryAfterByHint(err)
+		}
+		if hint := errorRetryAfterHintDuration(err, now); hint > 0 {
+			failedDeadline := now.Add(hint)
+			hasQuota = true
+			if deadline.IsZero() || failedDeadline.Before(deadline) {
+				deadline = failedDeadline
+			}
+		} else if hasExistingPool && !existingPool.deadline.IsZero() {
+			hasQuota = true
+			if deadline.IsZero() || existingPool.deadline.Before(deadline) {
+				deadline = existingPool.deadline
+			}
+		}
+	} else if snap.hasUnblocked {
+		return err
+	}
+	if transient || !hasQuota || deadline.IsZero() {
+		return err
+	}
+	if hasExistingPool {
+		if !existingPool.deadline.IsZero() && !deadline.Before(existingPool.deadline) {
+			return err
+		}
+		cause := err
+		if err == existingPool {
+			cause = existingPool.cause
+		}
+		return &poolCooldownTerminalError{cause: cause, deadline: deadline}
+	}
+	if hasExistingMC {
+		if err == existingMC && !deadline.Before(now) && deadline.Before(existingMC.resetAt) {
+			// The direct error was copied above.
+			existingMC.resetAt = deadline
+			existingMC.resetIn = deadline.Sub(now)
+		}
+		return err
+	}
+	return &poolCooldownTerminalError{cause: err, deadline: deadline}
 }
 
 // AnnotateMidStreamOverloadRetryAfter reconciles a mid-stream 502/503 Retry-After

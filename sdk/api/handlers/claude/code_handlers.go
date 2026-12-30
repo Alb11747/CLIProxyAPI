@@ -616,6 +616,8 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithResolvedStatus(msg *interfaces.E
 	errType, message := claudeErrorDetailFromText(status, errText)
 	if statusOverridden {
 		errType = claudeErrorTypeFromStatus(status)
+	} else if status == http.StatusTooManyRequests && errType == "usage_limit_reached" {
+		errType = "rate_limit_error"
 	}
 	if rawStatus == http.StatusTooManyRequests && errCause != nil {
 		var cooldown interface{ IsModelCooldown() bool }
