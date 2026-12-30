@@ -114,6 +114,8 @@ type Capabilities struct {
 	SchedulerContinuity SchedulerContinuity
 	// SchedulerRefusal optionally answers a Claude 429 for the subscription before the host acts on it.
 	SchedulerRefusal SchedulerRefusal
+	// UsageReadingObserver receives verified management usage answers outside the request.
+	UsageReadingObserver UsageReadingObserver
 	// SessionBindingAdvisor optionally advises native session affinity when creating
 	// or replacing a session binding without taking over full scheduling or disabling
 	// host.affinity.lookup (schema v14+). It reuses the scheduler.pick RPC transport

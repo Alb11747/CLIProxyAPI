@@ -2120,14 +2120,28 @@ func applyClaudeHeadersWithDeviceProfile(
 // makes it structurally impossible for one of the three request paths to drift
 // away from the others, which is exactly how the streaming and non-streaming
 // beta sets diverged before.
-func doClaudeUpstreamRequest(client *http.Client, req *http.Request, body []byte, cfg *config.Config) (*http.Response, error) {
-	applyClaudeWireHeaderCasing(req)
-	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
-	compressedReq := helps.CompressClaudeRequest(req, body, cfg)
-	if compressedReq == nil {
+func doClaudeUpstreamRequest(client *http.Client, req *http.Request, auth *cliproxyauth.Auth, body []byte, cfg *config.Config) (*http.Response, error) {
+	send := func(req *http.Request) (*http.Response, error) {
+		latest, err := cliproxyauth.ClaudeDispatchAuth(req.Context(), auth)
+		if err != nil {
+			return nil, err
+		}
+		if latest != auth {
+			old, _ := claudeCreds(auth)
+			if req.Header.Get("Authorization") == "Bearer "+old {
+				token, _ := claudeCreds(latest)
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
+		}
+		cliproxyexecutor.MarkUpstreamAttempt(req.Context())
 		return client.Do(req)
 	}
-	resp, errDo := client.Do(compressedReq)
+	applyClaudeWireHeaderCasing(req)
+	compressedReq := helps.CompressClaudeRequest(req, body, cfg)
+	if compressedReq == nil {
+		return send(req)
+	}
+	resp, errDo := send(compressedReq)
 	if errDo != nil || !helps.ClaudeRejectedRequestEncoding(resp) {
 		return resp, errDo
 	}
@@ -2136,7 +2150,7 @@ func doClaudeUpstreamRequest(client *http.Client, req *http.Request, body []byte
 			log.Errorf("claude executor: close rejected compressed response body error: %v", errClose)
 		}
 	}
-	return client.Do(req)
+	return send(req)
 }
 
 // claudeWireHeaderCasing maps Go's canonical header name to the exact casing

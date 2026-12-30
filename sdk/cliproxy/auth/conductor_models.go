@@ -310,6 +310,18 @@ func (m *Manager) selectionModelKeyForAuth(auth *Auth, routeModel string) string
 	return canonicalModelKey(m.selectionModelForAuth(auth, routeModel))
 }
 
+// maxTransientCatalogCooldown separates temporary failures from rejections when both
+// hit a model: the longer deadline survives, but LastError is the latest one. Temporary
+// failures cool down for about a minute, rejections for 30 minutes or more.
+const maxTransientCatalogCooldown = 10 * time.Minute
+
+// isTemporaryUpstreamFailure reports whether a model's last error says nothing about
+// the model or the credential, so the model is expected back once its cooldown ends.
+func isTemporaryUpstreamFailure(err *Error) bool {
+	return err != nil && !isModelSupportResultError(err) &&
+		(isTransientCooldownStatus(statusCodeFromResult(err)) || isTransientRateLimitResultError(err))
+}
+
 func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, now time.Time) registry.ClientModelProjection {
 	targetModel := strings.TrimSpace(routeModel)
 	if targetModel == "" {
@@ -461,6 +473,11 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 			if provider == "claude" {
 				suspendReason = registry.SuspendReasonClaudeCapacity
 			}
+		} else if provider == "codex" && !suspendUntil.IsZero() && suspendUntil.Sub(now) <= maxTransientCatalogCooldown && isTemporaryUpstreamFailure(state.LastError) {
+			// Codex uses fallback metadata for a model missing from its catalog, which
+			// drops audio input and changes the tools of running sessions
+			// (openai/codex#54878). A gateway error must not do that.
+			suspendReason = registry.SuspendReasonCodexCapacity
 		}
 	}
 

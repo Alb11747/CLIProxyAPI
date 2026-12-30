@@ -307,9 +307,20 @@ func TestRefreshModelDefinitions_UsesConfiguredProxy(t *testing.T) {
 	}))
 	t.Cleanup(devinSrv.Close)
 
+	original := registry.GetClaudeCodeProfile()
+	profile := original
+	profile.UserAgent = "claude-cli/2.1.321 (external, cli)"
+	payload, errMarshal := json.Marshal(profile)
+	if errMarshal != nil {
+		t.Fatal(errMarshal)
+	}
 	var proxiedHits atomic.Int32
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		proxiedHits.Add(1)
+		if r.URL.Path == "/profile" {
+			_, _ = w.Write(payload)
+			return
+		}
 		outbound, errReq := http.NewRequestWithContext(r.Context(), r.Method, r.URL.String(), nil)
 		if errReq != nil {
 			http.Error(w, errReq.Error(), http.StatusBadGateway)
@@ -343,11 +354,26 @@ func TestRefreshModelDefinitions_UsesConfiguredProxy(t *testing.T) {
 			ProxyURL: proxySrv.URL,
 		},
 		Models: config.ModelCatalogs{
-			Catalog:      generalSrv.URL,
-			CodexCatalog: codexSrv.URL,
-			DevinCatalog: devinSrv.URL,
+			Catalog:       generalSrv.URL,
+			CodexCatalog:  codexSrv.URL,
+			DevinCatalog:  devinSrv.URL,
+			ClaudeProfile: generalSrv.URL + "/profile",
 		},
 	}
+	t.Cleanup(func() {
+		sources := cfg.Models
+		sources.ClaudeProfile = filepath.Join(cfg.AuthDir, "original.json")
+		data, errEncode := json.Marshal(original)
+		if errEncode != nil {
+			t.Fatal(errEncode)
+		}
+		if errWrite := os.WriteFile(sources.ClaudeProfile, data, 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		if _, errRestore := registry.RefreshModelCatalogsWithPolicy(context.Background(), sources, false); errRestore != nil {
+			t.Errorf("restore original profile: %v", errRestore)
+		}
+	})
 	h := NewHandlerWithoutConfigFilePath(cfg, nil)
 
 	gin.SetMode(gin.TestMode)
@@ -359,8 +385,11 @@ func TestRefreshModelDefinitions_UsesConfiguredProxy(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body = %s", rec.Code, http.StatusOK, rec.Body.String())
 	}
-	if proxiedHits.Load() != 3 {
-		t.Fatalf("proxiedHits = %d, want 3 (all three catalogs routed via configured proxy-url)", proxiedHits.Load())
+	if got := registry.GetClaudeCodeProfile(); got != profile {
+		t.Fatalf("profile = %+v, want %+v", got, profile)
+	}
+	if proxiedHits.Load() != 4 {
+		t.Fatalf("proxiedHits = %d, want 4 (all four catalogs routed via configured proxy-url)", proxiedHits.Load())
 	}
 }
 

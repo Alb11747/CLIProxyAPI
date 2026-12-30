@@ -62,6 +62,8 @@ type Auth struct {
 	ID string `json:"id"`
 	// RegistrationEpoch tracks monotonic registration cycles across unregister/re-register.
 	RegistrationEpoch uint64 `json:"registration_epoch,omitempty"`
+	// lastReplacement distinguishes a new sign-in from token rotation within one registration.
+	lastReplacement uint64
 	// CredentialVersion tracks monotonic credential replacements for secret material.
 	CredentialVersion uint64 `json:"credential_version,omitempty"`
 	// Generation tracks monotonic mutations to resolve scheduler/reconcile snapshot races.

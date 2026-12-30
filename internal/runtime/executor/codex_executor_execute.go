@@ -478,7 +478,11 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 			out = sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, originalPayload, body, completedData, &param)
 		}
 		if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
-			return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
+			// Retrying a local translation failure would regenerate an already completed answer.
+			return cliproxyexecutor.Response{}, statusErr{
+				code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage,
+				requestStop: eventType == "response.completed",
+			}
 		}
 		detail, hasDetail := helps.ParseCodexUsageWithOutputItems(completedData, outputItemsByIndex, outputItemsFallback)
 		if responseFormat == sdktranslator.FormatOpenAIResponse {
@@ -496,7 +500,7 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 			}
 			compactedPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(withoutCodexCompactionSummary(ctx), summaryState.provider, req.Model, summaryState.baseModel, summaryState.compactionOpts, summaryState.decision, out)
 			if errBuild != nil {
-				err = statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
+				err = statusErr{code: http.StatusBadGateway, msg: errBuild.Error(), requestStop: true}
 				if hasDetail {
 					reporter.PublishFailureWithDetail(ctx, detail, err)
 				} else {

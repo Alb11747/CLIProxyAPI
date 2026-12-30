@@ -4192,6 +4192,9 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 		return nil, errVerifyCredentialSuperseded
 	}
 
+	if auth.Provider == "claude" && (target.RegistrationEpoch != auth.RegistrationEpoch || target.lastReplacement != auth.lastReplacement || target.Disabled || target.Status == StatusDisabled) {
+		return nil, claudeSupersededError()
+	}
 	// The backing record may have changed since selection; verify the actual
 	// snapshot before allowing preparation to perform network I/O.
 	if errOwnership := verifyPreparedAntigravityCredentialForExecutor(ctx, provider, executor, auth, target); errOwnership != nil {
